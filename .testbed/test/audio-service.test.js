@@ -476,6 +476,179 @@ test("natural playback end disconnects its node once and remains stable through 
   assert.equal(node.disconnectCalls, 1, "destroy must not retire an already-ended node twice");
 });
 
+test("encoded short audio retains an exact context-clock silent scoring tail and stale music ends cannot finish it", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  const bytes = createArrayBufferSource("short-tail");
+  await service.load(bytes, { minimumDurationSeconds: 3 });
+  assert.equal(service.getSource()?.durationSeconds, 2, "decoded music metadata is unchanged");
+  assert.equal(service.getStatus().durationSeconds, 3);
+  await service.play();
+  const music = audioContext.createdNodes[0];
+  const tail = audioContext.createdNodes[1];
+  assert.equal(music?.buffer?.duration, 2);
+  assert.equal(tail?.buffer?.duration, 1 / 48000);
+  assert.deepEqual(tail?.connections, [], "silent scheduling source is never audible");
+  assert.equal(tail?.startWhen, 2);
+  assert.equal(tail?.startDuration, 1);
+  assert.equal(tail?.loop, true);
+  audioContext.advance(2);
+  const staleMusicEnd = music?.onended;
+  staleMusicEnd?.();
+  assert.equal(music?.disconnectCalls, 1);
+  assert.equal(service.getStatus().state, "playing");
+  audioContext.advance(0.5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2.5);
+  staleMusicEnd?.();
+  assert.equal(service.getStatus().state, "playing");
+  audioContext.advance(0.5);
+  tail?.onended?.();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 3);
+  assert.equal(service.getClockSnapshot().playing, false);
+  assert.equal(tail?.stopCalls, 0);
+  assert.equal(tail?.disconnectCalls, 1);
+  await service.releaseLease();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getStatus().leaseState, "released");
+});
+
+test("seek into silent tail, pause, resume, visibility, lease and destroy retain truthful ownership", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  await service.load(createArrayBufferSource("tail-controls"), { minimumDurationSeconds: 3 });
+  await service.play();
+  const oldTailEnd = audioContext.createdNodes[1]?.onended;
+  await service.seek(2.25);
+  assert.equal(audioContext.createdNodes.length, 3, "seek past music EOF creates only silent tail");
+  assert.equal(audioContext.createdNodes[2]?.startWhen, 0);
+  assert.equal(audioContext.createdNodes[2]?.startDuration, 0.75);
+  oldTailEnd?.();
+  assert.equal(service.getStatus().state, "playing", "retired tail cannot finish new intent");
+  audioContext.advance(0.25);
+  await service.pause();
+  audioContext.advance(5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2.5);
+  await service.play();
+  assert.equal(audioContext.createdNodes.length, 4);
+  await service.setDocumentHidden(true);
+  assert.equal(service.getStatus().state, "paused");
+  await service.setDocumentHidden(false);
+  assert.equal(service.getStatus().state, "playing");
+  await service.pauseForLease();
+  assert.equal(service.getStatus().leaseState, "inactive");
+  await service.activateLease();
+  assert.equal(service.getStatus().state, "playing");
+  const pendingEnd = audioContext.createdNodes.at(-1)?.onended;
+  await service.destroy();
+  pendingEnd?.();
+  assert.equal(service.getStatus().state, "destroyed");
+  assert.ok(audioContext.createdNodes.every(node => node.disconnected));
+});
+
+test("minimum scoring duration is opt-in, bounded, and rejected before mutating a loaded source", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  const source = createArrayBufferSource("no-tail");
+  await service.load(source);
+  await service.play();
+  assert.equal(audioContext.createdNodes.length, 1);
+  await service.stop();
+  for (const invalid of [NaN, Infinity, -1, 86401, "3", null]) {
+    await assert.rejects(service.load(source, { minimumDurationSeconds: /** @type {number} */ (invalid) }), /minimumDurationSeconds/u);
+    assert.equal(service.getStatus().sourceId, "no-tail");
+  }
+  await service.load(source, { minimumDurationSeconds: 1 });
+  await service.play();
+  assert.equal(audioContext.createdNodes.length, 2, "minimum below decoded duration needs no extra node");
+  assert.equal(service.getStatus().durationSeconds, 2);
+  assert.equal(service.getSource()?.durationSeconds, 2);
+});
+
+test("ensureMinimumDurationSeconds extends ready and paused sources without re-decode or music restart", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  await service.load(createArrayBufferSource("switch-before-play"));
+  assert.equal(service.ensureMinimumDurationSeconds(3).durationSeconds, 3);
+  assert.equal(service.ensureMinimumDurationSeconds(2).durationSeconds, 3, "later variants cannot shorten the clock");
+  assert.equal(service.getSource()?.durationSeconds, 2);
+  assert.equal(audioContext.decodeCalls, 1);
+  assert.equal(audioContext.createdNodes.length, 0);
+  await service.play();
+  const music = audioContext.createdNodes[0];
+  audioContext.advance(2);
+  music?.onended?.();
+  audioContext.advance(0.25);
+  await service.pause();
+  const frozen = service.getClockSnapshot().positionSeconds;
+  assert.equal(frozen, 2.25);
+  assert.equal(service.ensureMinimumDurationSeconds(4).durationSeconds, 4);
+  assert.equal(service.getClockSnapshot().positionSeconds, frozen);
+  assert.equal(service.getClockSnapshot().playing, false);
+  await service.play();
+  assert.equal(audioContext.createdNodes.length, 3, "paused silent tail resumes without replaying music");
+  assert.equal(audioContext.createdNodes[2]?.startDuration, 1.75);
+  audioContext.advance(1.75);
+  audioContext.createdNodes[2]?.onended?.();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 4);
+  assert.equal(audioContext.decodeCalls, 1);
+});
+
+test("extension during music and silent tail replaces only tail schedule; stale ends are ignored", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  await service.load(createArrayBufferSource("variant-switch"), { minimumDurationSeconds: 3 });
+  await service.play();
+  const music = audioContext.createdNodes[0];
+  const firstTail = audioContext.createdNodes[1];
+  const obsoleteEnd = firstTail?.onended;
+  audioContext.advance(1);
+  const before = service.getClockSnapshot();
+  assert.equal(service.ensureMinimumDurationSeconds(4).durationSeconds, 4);
+  assert.equal(service.getClockSnapshot().positionSeconds, before.positionSeconds);
+  assert.equal(audioContext.createdNodes[0], music);
+  assert.equal(music?.stopCalls, 0);
+  assert.equal(audioContext.decodeCalls, 1);
+  assert.equal(firstTail?.stopCalls, 1);
+  assert.equal(audioContext.createdNodes[2]?.startWhen, 2);
+  assert.equal(audioContext.createdNodes[2]?.startDuration, 2);
+  obsoleteEnd?.();
+  assert.equal(service.getStatus().state, "playing");
+  audioContext.advance(1);
+  music?.onended?.();
+  audioContext.advance(0.25);
+  const oldTail = audioContext.createdNodes[2];
+  const staleTailEnd = oldTail?.onended;
+  assert.equal(service.ensureMinimumDurationSeconds(5).durationSeconds, 5);
+  assert.equal(oldTail?.stopCalls, 1);
+  assert.equal(audioContext.createdNodes[3]?.startWhen, 2.25);
+  assert.equal(audioContext.createdNodes[3]?.startDuration, 2.75);
+  staleTailEnd?.();
+  assert.equal(service.getStatus().state, "playing");
+  audioContext.advance(2.75);
+  audioContext.createdNodes[3]?.onended?.();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  assert.equal(service.ensureMinimumDurationSeconds(4).durationSeconds, 5);
+  assert.throws(() => service.ensureMinimumDurationSeconds(6), /naturally ended/u);
+});
+
+test("extension is rejected before source load, after destruction, and for generated silence or invalid values", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  assert.throws(() => service.ensureMinimumDurationSeconds(3), /decoded encoded/u);
+  await service.load(createArrayBufferSource("validation"));
+  for (const value of [undefined, null, NaN, Infinity, -1, 86401, "3"]) {
+    assert.throws(() => service.ensureMinimumDurationSeconds(/** @type {number} */ (value)), /minimumDurationSeconds/u);
+    assert.equal(service.getStatus().durationSeconds, 2);
+  }
+  await service.load({ id: "silence", kind: "generated-silence", label: "Silence", durationSeconds: 2 });
+  assert.throws(() => service.ensureMinimumDurationSeconds(3), /decoded encoded/u);
+  await service.destroy();
+  assert.throws(() => service.ensureMinimumDurationSeconds(3), /decoded encoded/u);
+});
+
 test("source-node create, connect, and start failures report context truth without leaking partial nodes", async () => {
   for (const phase of ["create", "connect", "start"]) {
     const failure = new DOMException(`${phase} failed`, "InvalidStateError");
@@ -800,6 +973,8 @@ function createUrlSource(id, url) {
  *   stopCalls: number,
  *   disconnectCalls: number,
  *   offset: number,
+ *   startWhen: number,
+ *   startDuration: number | undefined,
  *   connections: unknown[]
  * }} FakeBufferSource
  */
@@ -875,6 +1050,10 @@ function createFakeAudioContext(options = {}) {
       }
       return { duration: options.decodedDurationSeconds ?? 30 };
     },
+    sampleRate: 48000,
+    createBuffer(_channels, length, sampleRate) {
+      return { duration: length / sampleRate };
+    },
     createBufferSource() {
       if (options.createNodeError) {
         throw options.createNodeError;
@@ -889,6 +1068,8 @@ function createFakeAudioContext(options = {}) {
         stopCalls: 0,
         disconnectCalls: 0,
         offset: 0,
+        startWhen: 0,
+        startDuration: undefined,
         connections: [],
         connect(destination) {
           if (options.connectError) {
@@ -896,12 +1077,14 @@ function createFakeAudioContext(options = {}) {
           }
           node.connections.push(destination);
         },
-        start(_when = 0, offset = 0) {
+        start(when = 0, offset = 0, duration) {
           if (options.startError) {
             throw options.startError;
           }
           node.started = true;
           node.offset = offset;
+          node.startWhen = when;
+          node.startDuration = duration;
         },
         stop() {
           node.stopCalls += 1;

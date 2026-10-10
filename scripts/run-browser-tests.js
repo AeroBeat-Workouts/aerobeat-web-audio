@@ -246,6 +246,68 @@ try {
   if (!realGain.supported || !realGain.gainBuses || !realGain.frozen || realGain.createdGainCount !== 2 || JSON.stringify(realGain.defaults) !== JSON.stringify({ musicVolume: 0.5, sfxVolume: 0.5 }) || JSON.stringify(realGain.initialGainValues) !== JSON.stringify([0.5, 0.5]) || JSON.stringify(realGain.applied) !== JSON.stringify({ musicVolume: 0, sfxVolume: 1 }) || JSON.stringify(realGain.appliedGainValues) !== JSON.stringify([0, 1]) || !realGain.gainConnections.every(connections => connections.length === 1 && connections[0]) || realGain.gainDisconnectCalls.some(calls => calls !== 1) || realGain.callerContextState === "closed" || realGain.statusKeys.includes("musicVolume") || realGain.statusKeys.includes("sfxVolume")) {
     throw new Error(`Real browser GainNode/private mix proof failed: ${JSON.stringify(realGain)}`);
   }
+  const realTail = await page.evaluate(async modulePath => {
+    const { createAeroWebAudioService } = /** @type {typeof import("../src/index.js")} */ (await import(modulePath));
+    const context = new AudioContext();
+    await context.resume();
+    const music = context.createBuffer(1, Math.round(context.sampleRate * 0.06), context.sampleRate);
+    const originalDecode = context.decodeAudioData.bind(context);
+    Object.defineProperty(context, "decodeAudioData", { value: async () => music });
+    const service = createAeroWebAudioService({ audioContext: /** @type {import("../src/index.js").AudioContextAdapter} */ (/** @type {unknown} */ (context)) });
+    await service.load({ id: "browser-short-tail", kind: "array-buffer", label: "Browser short tail", arrayBuffer: new Uint8Array([1, 2, 3]).buffer }, { minimumDurationSeconds: 0.26 });
+    const metadataDuration = service.getSource()?.durationSeconds;
+    /** @type {{ when: number, duration: number | undefined, loop: boolean }[]} */
+    const tailSchedules = [];
+    const createBufferSource = context.createBufferSource.bind(context);
+    Object.defineProperty(context, "createBufferSource", { value: () => {
+      const node = createBufferSource();
+      const start = node.start.bind(node);
+      Object.defineProperty(node, "start", { value: (when = 0, offset = 0, duration) => {
+        if (node.buffer?.length === 1) tailSchedules.push({ when, duration, loop: node.loop });
+        return start(when, offset, duration);
+      } });
+      return node;
+    } });
+    await service.play();
+    const afterAudio = await new Promise(resolve => setTimeout(() => resolve({ ...service.getStatus(), clock: service.getClockSnapshot() }), 130));
+    const afterTail = await new Promise(resolve => setTimeout(() => resolve({ ...service.getStatus(), clock: service.getClockSnapshot() }), 220));
+    await service.seek(0.1);
+    await service.play();
+    const seeked = service.getClockSnapshot();
+    await service.destroy();
+    await context.close();
+    return { metadataDuration, afterAudio, afterTail, seeked, tailSchedules };
+  }, "/src/index.js");
+  if (realTail.metadataDuration !== 0.06 || realTail.tailSchedules.length !== 2 || !realTail.tailSchedules.every(schedule => schedule.loop && schedule.duration !== undefined && schedule.duration > 0.1) || realTail.afterAudio.state !== "playing" || !realTail.afterAudio.clock.playing || realTail.afterAudio.clock.positionSeconds <= 0.06 || realTail.afterAudio.clock.positionSeconds >= 0.26 || realTail.afterTail.state !== "stopped" || realTail.afterTail.clock.playing || realTail.afterTail.clock.positionSeconds !== 0.26 || Math.abs(realTail.seeked.positionSeconds - 0.1) > 0.001) {
+    throw new Error(`Real browser short-buffer silent-tail clock proof failed: ${JSON.stringify(realTail)}`);
+  }
+  const switchedTail = await page.evaluate(async modulePath => {
+    const { createAeroWebAudioService } = /** @type {typeof import("../src/index.js")} */ (await import(modulePath));
+    const context = new AudioContext();
+    await context.resume();
+    const shortBuffer = context.createBuffer(1, Math.round(context.sampleRate * 0.08), context.sampleRate);
+    Object.defineProperty(context, "decodeAudioData", { value: async () => shortBuffer });
+    const service = createAeroWebAudioService({ audioContext: /** @type {import("../src/index.js").AudioContextAdapter} */ (/** @type {unknown} */ (context)) });
+    const source = { id: "switch-tail", kind: "array-buffer", label: "Switch", arrayBuffer: new Uint8Array([4, 5, 6]).buffer };
+    await service.load(/** @type {import("../src/index.js").AudioSourceDescriptorInput} */ (source));
+    const ready = service.ensureMinimumDurationSeconds(0.18);
+    await service.play();
+    const whilePlaying = service.ensureMinimumDurationSeconds(0.4);
+    const silent = await new Promise(resolve => setTimeout(() => resolve({ ...service.getStatus(), clock: service.getClockSnapshot() }), 180));
+    await service.pause();
+    const paused = service.getClockSnapshot();
+    const extendedPaused = service.ensureMinimumDurationSeconds(0.65);
+    await service.play();
+    const resumed = service.getClockSnapshot();
+    const ended = await new Promise(resolve => setTimeout(() => resolve({ ...service.getStatus(), clock: service.getClockSnapshot() }), 550));
+    const decodedDuration = service.getSource()?.durationSeconds;
+    await service.destroy();
+    await context.close();
+    return { ready, whilePlaying, silent, paused, extendedPaused, resumed, ended, decodedDuration };
+  }, "/src/index.js");
+  if (switchedTail.ready.durationSeconds !== 0.18 || switchedTail.whilePlaying.durationSeconds !== 0.4 || switchedTail.silent.state !== "playing" || !switchedTail.silent.clock.playing || switchedTail.silent.clock.positionSeconds <= 0.08 || switchedTail.silent.clock.positionSeconds >= 0.4 || switchedTail.paused.playing || switchedTail.extendedPaused.durationSeconds !== 0.65 || switchedTail.resumed.positionSeconds < switchedTail.paused.positionSeconds || switchedTail.resumed.positionSeconds - switchedTail.paused.positionSeconds > 0.02 || switchedTail.ended.state !== "stopped" || switchedTail.ended.clock.positionSeconds !== 0.65 || switchedTail.ended.clock.playing || switchedTail.decodedDuration !== 0.08) {
+    throw new Error(`Real browser variant-switch audio-clock extension failed: ${JSON.stringify(switchedTail)}`);
+  }
   await verifyDefaultHash(page, true);
   const insecureHost = nonLoopbackIpv4();
   if (!insecureHost) throw new Error("A genuine non-loopback Tailscale IPv4 address is required for insecure-context browser verification");

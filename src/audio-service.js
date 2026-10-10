@@ -74,9 +74,10 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
 /**
  * @typedef {Object} AudioBufferSourceNodeAdapter
  * @property {AudioBufferAdapter | null} buffer Decoded buffer.
+ * @property {boolean} [loop] Whether a silent scheduling buffer loops for its explicitly bounded duration.
  * @property {(() => void) | null} onended End callback.
  * @property {(destination: unknown) => void} connect Connects to a destination.
- * @property {(when?: number, offset?: number) => void} start Starts buffer playback.
+ * @property {(when?: number, offset?: number, duration?: number) => void} start Starts buffer playback.
  * @property {() => void} stop Stops buffer playback.
  * @property {() => void} disconnect Disconnects the node.
  */
@@ -105,6 +106,8 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
  * @property {() => Promise<void>} close Closes the audio context.
  * @property {(bytes: ArrayBuffer) => Promise<AudioBufferAdapter>} [decodeAudioData] Decodes encoded audio bytes.
  * @property {() => AudioBufferSourceNodeAdapter} [createBufferSource] Creates a one-shot decoded-buffer source.
+ * @property {(channels: number, length: number, sampleRate: number) => AudioBufferAdapter} [createBuffer] Creates a tiny silent tail buffer.
+ * @property {number} [sampleRate] Audio context sample rate for the silent tail.
  * @property {() => AudioGainNodeAdapter} [createGain] Creates a service-owned gain bus.
  */
 
@@ -132,6 +135,7 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
 /**
  * @typedef {Object} AudioLoadOptions
  * @property {AbortSignal | undefined} [signal] Optional caller cancellation signal.
+ * @property {number | undefined} [minimumDurationSeconds] Optional caller-owned scoring clock minimum, finite and within 0–86400 seconds. Encoded sources only; music metadata and bytes remain unchanged.
  */
 
 /**
@@ -154,6 +158,7 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
  * @property {() => AudioMixSnapshot} getMixSnapshot Reads immutable bounded Music/future-SFX gain values.
  * @property {(mix: AudioMixSnapshot) => AudioMixSnapshot} setMix Applies an exact bounded Music/future-SFX mix without restarting playback.
  * @property {(source: AudioSourceDescriptorInput, options?: AudioLoadOptions) => Promise<AudioOperationResult>} load Loads and decodes a source.
+ * @property {(seconds: number) => AudioServiceStatus} ensureMinimumDurationSeconds Extends an already-decoded encoded source's clock duration, preserving transport intent and music playback.
  * @property {() => Promise<AudioOperationResult>} play Starts or resumes playback.
  * @property {() => Promise<AudioOperationResult>} pause Pauses playback.
  * @property {() => Promise<AudioOperationResult>} stop Stops playback and rewinds to zero.
@@ -189,6 +194,12 @@ export function createAeroWebAudioService(options = {}) {
   let decodedBuffer;
   /** @type {AudioBufferSourceNodeAdapter | undefined} */
   let playbackNode;
+  /** @type {AudioBufferSourceNodeAdapter | undefined} */
+  let tailNode;
+  /** @type {number | undefined} */
+  let minimumDurationSeconds;
+  /** @type {number | undefined} */
+  let playbackDurationSeconds;
   /** @type {PlaybackClock} */
   let clock = createPlaybackClock();
   /** @type {AudioServiceState} */
@@ -248,6 +259,7 @@ export function createAeroWebAudioService(options = {}) {
     getMixSnapshot,
     setMix,
     load,
+    ensureMinimumDurationSeconds,
     play,
     pause,
     stop,
@@ -271,7 +283,7 @@ export function createAeroWebAudioService(options = {}) {
       generation,
       sourceId: source?.id,
       positionSeconds: snapshot.positionSeconds,
-      durationSeconds: source?.durationSeconds ?? snapshot.durationSeconds,
+      durationSeconds: snapshot.durationSeconds,
       contextState: audioContext?.state ?? "unavailable",
       autoplayState,
       visibilityState,
@@ -314,6 +326,13 @@ export function createAeroWebAudioService(options = {}) {
     }
 
     const descriptor = createAudioSourceDescriptor(sourceInput);
+    const requestedMinimum = validateMinimumDuration(loadOptions.minimumDurationSeconds);
+    if (requestedMinimum !== undefined && descriptor.kind === "generated-silence") {
+      throw new TypeError("minimumDurationSeconds applies only to encoded audio sources");
+    }
+    if (requestedMinimum !== undefined && (!audioContext.createBuffer || !audioContext.createBufferSource)) {
+      throw new TypeError("minimumDurationSeconds requires AudioContext buffer creation and playback");
+    }
     const currentGeneration = ++generation;
     ++operationId;
     loadController?.abort();
@@ -322,6 +341,8 @@ export function createAeroWebAudioService(options = {}) {
     stopPlaybackNode();
     revokeOwnedObjectUrl();
     decodedBuffer = undefined;
+    minimumDurationSeconds = requestedMinimum;
+    playbackDurationSeconds = descriptor.durationSeconds;
     source = descriptor;
     ownedObjectUrl = descriptor.kind === "object-url" && descriptor.ownsObjectUrl ? descriptor.url : undefined;
     clock = createPlaybackClock({ durationSeconds: descriptor.durationSeconds });
@@ -358,7 +379,8 @@ export function createAeroWebAudioService(options = {}) {
       throwIfAborted(linked.controller.signal);
       decodedBuffer = nextBuffer;
       source = Object.freeze({ ...descriptor, durationSeconds: normalizeDecodedDuration(nextBuffer.duration, descriptor.durationSeconds) });
-      clock = createPlaybackClock({ durationSeconds: source.durationSeconds });
+      playbackDurationSeconds = Math.max(source.durationSeconds ?? 0, minimumDurationSeconds ?? 0);
+      clock = createPlaybackClock({ durationSeconds: playbackDurationSeconds });
       state = "ready";
       error = undefined;
       return result(previousStatus, false);
@@ -375,6 +397,49 @@ export function createAeroWebAudioService(options = {}) {
         loadController = undefined;
       }
     }
+  }
+
+  /**
+   * @param {number} seconds
+   * @returns {AudioServiceStatus}
+   */
+  function ensureMinimumDurationSeconds(seconds) {
+    const requestedMinimum = validateMinimumDuration(seconds);
+    if (requestedMinimum === undefined) {
+      throw new TypeError("minimumDurationSeconds must be supplied");
+    }
+    if (destroyed || !source || source.kind === "generated-silence" || !decodedBuffer || state === "loading" || state === "error") {
+      throw new Error("A decoded encoded audio source must be loaded before extending its clock");
+    }
+    if (!audioContext?.createBuffer || !audioContext.createBufferSource) {
+      throw new TypeError("minimumDurationSeconds requires AudioContext buffer creation and playback");
+    }
+    if (requestedMinimum <= (playbackDurationSeconds ?? 0)) return getStatus();
+    const position = clock.snapshot(contextTime()).positionSeconds;
+    if (state === "stopped" && position >= (playbackDurationSeconds ?? 0) && position > 0) {
+      throw new Error("Cannot extend a naturally ended audio source; the scoring clock has stopped");
+    }
+    if (state === "playing") {
+      // The old onended must be retired before replacing its schedule; keep the
+      // music node and playback clock untouched, including when music has ended.
+      stopTailNode();
+      minimumDurationSeconds = requestedMinimum;
+      playbackDurationSeconds = requestedMinimum;
+      clock.extendDuration(requestedMinimum);
+      try {
+        startTailNode(position, generation);
+      } catch (cause) {
+        clock.pause(contextTime());
+        stopPlaybackNode();
+        const failure = normalizeFailure(cause, false);
+        setTerminalError(failure.code, failure.message);
+      }
+    } else {
+      minimumDurationSeconds = requestedMinimum;
+      playbackDurationSeconds = requestedMinimum;
+      clock.extendDuration(requestedMinimum);
+    }
+    return getStatus();
   }
 
   /** @returns {Promise<AudioOperationResult>} */
@@ -425,11 +490,12 @@ export function createAeroWebAudioService(options = {}) {
       autoplayState = "allowed";
       error = undefined;
       let snapshot = clock.snapshot(contextTime());
-      if (source.durationSeconds !== undefined && snapshot.positionSeconds >= source.durationSeconds) {
+      if (playbackDurationSeconds !== undefined && snapshot.positionSeconds >= playbackDurationSeconds) {
         clock.seek(0, contextTime());
         snapshot = clock.snapshot(contextTime());
       }
       startPlaybackNode(snapshot.positionSeconds, currentGeneration);
+      startTailNode(snapshot.positionSeconds, currentGeneration);
       clock.start(contextTime());
       state = "playing";
       resumeAfterLease = false;
@@ -553,13 +619,14 @@ export function createAeroWebAudioService(options = {}) {
       return result(previousStatus, false);
     }
     const wasPlaying = state === "playing";
-    const safePosition = normalizePosition(positionSeconds, source?.durationSeconds);
+    const safePosition = normalizePosition(positionSeconds, playbackDurationSeconds);
     ++operationId;
     stopPlaybackNode();
     clock.seek(safePosition, contextTime());
     if (wasPlaying && audioContext) {
       try {
         startPlaybackNode(safePosition, generation);
+        startTailNode(safePosition, generation);
         clock.start(contextTime());
         state = "playing";
       } catch (cause) {
@@ -653,6 +720,8 @@ export function createAeroWebAudioService(options = {}) {
     disconnectGainBuses();
     revokeOwnedObjectUrl();
     decodedBuffer = undefined;
+    minimumDurationSeconds = undefined;
+    playbackDurationSeconds = undefined;
     source = undefined;
     clock.stop();
     leaseState = "released";
@@ -740,7 +809,7 @@ export function createAeroWebAudioService(options = {}) {
    */
   function startPlaybackNode(offsetSeconds, nodeGeneration) {
     stopPlaybackNode();
-    if (!decodedBuffer || !audioContext?.createBufferSource) {
+    if (!decodedBuffer || !audioContext?.createBufferSource || (minimumDurationSeconds !== undefined && offsetSeconds >= decodedBuffer.duration)) {
       return;
     }
     let node;
@@ -758,9 +827,10 @@ export function createAeroWebAudioService(options = {}) {
       playbackNode = undefined;
       node.onended = null;
       disconnectPlaybackNode(node);
-      clock.seek(source?.durationSeconds ?? decodedBuffer?.duration ?? offsetSeconds, contextTime());
-      clock.pause(contextTime());
-      state = "stopped";
+      if (tailNode) {
+        return;
+      }
+      finishNaturalPlayback(source?.durationSeconds ?? decodedBuffer?.duration ?? offsetSeconds);
     };
     try {
       const playbackDestination = musicGainNode ?? audioContext.destination;
@@ -776,14 +846,80 @@ export function createAeroWebAudioService(options = {}) {
     }
   }
 
+  /**
+   * A one-frame silent buffer schedules an exact AudioContext-time end without
+   * copying the decoded music or using a wall timer. It is deliberately never
+   * connected to the music bus or destination.
+   * @param {number} offsetSeconds
+   * @param {number} nodeGeneration
+   */
+  function startTailNode(offsetSeconds, nodeGeneration) {
+    if (!audioContext?.createBuffer || !audioContext.createBufferSource || !decodedBuffer || minimumDurationSeconds === undefined || minimumDurationSeconds <= decodedBuffer.duration || offsetSeconds >= (playbackDurationSeconds ?? 0)) {
+      return;
+    }
+    const sampleRate = audioContext.sampleRate ?? 48000;
+    const startTime = contextTime();
+    const tailStart = startTime + Math.max(0, decodedBuffer.duration - offsetSeconds);
+    const tailDuration = (playbackDurationSeconds ?? 0) - Math.max(decodedBuffer.duration, offsetSeconds);
+    /** @type {AudioBufferSourceNodeAdapter | undefined} */
+    let node;
+    try {
+      node = audioContext.createBufferSource();
+      tailNode = node;
+      node.buffer = audioContext.createBuffer(1, 1, sampleRate);
+      node.onended = () => {
+        if (node !== tailNode || nodeGeneration !== generation || state !== "playing") return;
+        tailNode = undefined;
+        node.onended = null;
+        disconnectPlaybackNode(node);
+        if (playbackNode) {
+          const music = playbackNode;
+          playbackNode = undefined;
+          music.onended = null;
+          stopAndDisconnectPlaybackNode(music);
+        }
+        finishNaturalPlayback(playbackDurationSeconds ?? 0);
+      };
+      // Starting after decoded EOF, with duration equal to the postlude,
+      // gives an onended event at exactly the declared minimum timeline time.
+      // A one-frame buffer cannot sustain that duration on its own: loop only
+      // this disconnected silent source, never the actual music source.
+      node.loop = true;
+      node.start(tailStart, 0, tailDuration);
+    } catch (cause) {
+      if (node) {
+        tailNode = undefined;
+        node.onended = null;
+        stopAndDisconnectPlaybackNode(node);
+      }
+      throw createAudioFailure("audio_context_failed", `Silent clock tail could not start${diagnosticSuffix(cause)}`);
+    }
+  }
+
+  /** @param {number} endSeconds */
+  function finishNaturalPlayback(endSeconds) {
+    clock.seek(endSeconds, contextTime());
+    clock.pause(contextTime());
+    state = "stopped";
+  }
+
   function stopPlaybackNode() {
     const node = playbackNode;
     playbackNode = undefined;
-    if (!node) {
-      return;
+    if (node) {
+      node.onended = null;
+      stopAndDisconnectPlaybackNode(node);
     }
-    node.onended = null;
-    stopAndDisconnectPlaybackNode(node);
+    stopTailNode();
+  }
+
+  function stopTailNode() {
+    const tail = tailNode;
+    tailNode = undefined;
+    if (tail) {
+      tail.onended = null;
+      stopAndDisconnectPlaybackNode(tail);
+    }
   }
 
   /** @param {AudioBufferSourceNodeAdapter} node */
@@ -954,6 +1090,21 @@ export function createAeroWebAudioService(options = {}) {
  */
 function createError(code, message) {
   return Object.freeze({ code, message });
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number | undefined}
+ */
+function validateMinimumDuration(value) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError("minimumDurationSeconds must be a finite number");
+  }
+  if (value < 0 || value > 86400) {
+    throw new RangeError("minimumDurationSeconds must be between 0 and 86400 seconds");
+  }
+  return value;
 }
 
 /**

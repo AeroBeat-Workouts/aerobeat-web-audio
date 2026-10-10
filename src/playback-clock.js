@@ -15,6 +15,7 @@
  * @property {(contextTimeSeconds: number) => void} pause Freezes the clock at the current position.
  * @property {() => void} stop Stops and rewinds to zero.
  * @property {(positionSeconds: number, contextTimeSeconds: number) => void} seek Sets the current playback position.
+ * @property {(durationSeconds: number) => void} extendDuration Extends the duration without changing playback phase or position.
  * @property {(contextTimeSeconds: number) => PlaybackClockSnapshot} snapshot Reads a clock snapshot.
  */
 
@@ -34,7 +35,7 @@
  * @returns {PlaybackClock}
  */
 export function createPlaybackClock(options = {}) {
-  const durationSeconds = options.durationSeconds;
+  let durationSeconds = options.durationSeconds;
   let playing = false;
   let offsetSeconds = 0;
   let startedAtContextTimeSeconds = 0;
@@ -58,6 +59,12 @@ export function createPlaybackClock(options = {}) {
     seek(positionSeconds, contextTimeSeconds) {
       offsetSeconds = normalizePosition(positionSeconds, durationSeconds);
       startedAtContextTimeSeconds = normalizeContextTime(contextTimeSeconds);
+    },
+    extendDuration(nextDurationSeconds) {
+      if (typeof nextDurationSeconds !== "number" || !Number.isFinite(nextDurationSeconds) || nextDurationSeconds < 0) {
+        throw new TypeError("Playback clock duration must be a nonnegative finite number");
+      }
+      durationSeconds = Math.max(durationSeconds ?? 0, nextDurationSeconds);
     },
     snapshot(contextTimeSeconds) {
       const safeContextTime = normalizeContextTime(contextTimeSeconds);
