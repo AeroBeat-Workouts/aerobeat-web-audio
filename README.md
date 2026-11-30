@@ -92,3 +92,9 @@ npm run test:browser
 ## Decisions
 
 Repo-local lifecycle rationale is recorded in `docs/decisions/per-game-audio-lifecycle.md`. Public contributor documentation belongs in `aerobeat-web-docs` after integration acceptance.
+
+## License
+
+The code is [MIT](LICENSE), Copyright (c) 2026 Gambit Games LLC.
+
+AeroBeat, the AeroBeat logo and AeroBeat art are trademarks of Gambit Games LLC. The open-source license covers the code only and grants no right to use the AeroBeat name or branding; forks must use a different name.
