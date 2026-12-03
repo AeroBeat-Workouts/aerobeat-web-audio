@@ -348,6 +348,9 @@ export function createAeroWebAudioService(options = {}) {
    * @returns {Promise<AudioOperationResult | null>}
    */
   async function consumeNextSource(token, input, loadOptions = {}) {
+    // A speculative or premature consumer must not interrupt current playback
+    // or retire the next slot. Activation belongs after the transport stops.
+    if (state === "playing" || state === "paused") return null;
     const slot = nextSource;
     if (!slot || slot.consumed || slot.token !== token || destroyed) return null;
     if (loadOptions.signal?.aborted) { clearNextSource(); return null; }

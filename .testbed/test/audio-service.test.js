@@ -51,9 +51,27 @@ test("private preparation leaves playing source, node, clock, lease and status u
   assert.equal(audioContext.createdNodes.length, 1);
   assert.equal(node?.stopped, false);
   assert.deepEqual(Object.keys(token), []);
+  const abortedAttempt = new AbortController();
+  abortedAttempt.abort();
+  assert.equal(await preparation.consume(token, next, { signal: abortedAttempt.signal }), null);
+  assert.deepEqual(service.getStatus(), before, "premature consume while playing leaves all transport status unchanged");
+  assert.deepEqual(service.getSource(), source);
+  assert.deepEqual(service.getClockSnapshot(), clock);
+  assert.equal(audioContext.createdNodes.length, 1);
+  assert.equal(node?.stopped, false);
+  assert.equal(node?.disconnected, false);
+  await service.pause();
+  const pausedStatus = service.getStatus();
+  const pausedClock = service.getClockSnapshot();
+  assert.equal(await preparation.consume(token, next), null);
+  assert.deepEqual(service.getStatus(), pausedStatus, "paused consume cannot replace transport or consume preparation");
+  assert.deepEqual(service.getClockSnapshot(), pausedClock);
+  assert.deepEqual(service.getSource(), source);
+  assert.equal(audioContext.createdNodes.length, 1);
+  await service.stop();
   const consumed = await preparation.consume(token, next, { minimumDurationSeconds: 45 });
   assert.equal(consumed?.status.state, "ready");
-  assert.equal(consumed?.previousStatus.state, "playing");
+  assert.equal(consumed?.previousStatus.state, "stopped");
   assert.equal(consumed?.status.generation, before.generation + 1);
   assert.equal(service.getSource()?.durationSeconds, 30);
   assert.equal(service.getClockSnapshot().durationSeconds, 45);
@@ -241,6 +259,7 @@ test("abort or replacement while preparation decode is pending retires only the 
     await rejected;
     if (action !== "ordinary-load") assert.deepEqual(service.getStatus(), before);
     if (replacement) {
+      await service.stop();
       assert.equal((await preparation.consume(replacement, createArrayBufferSource("replacement")))?.status.durationSeconds, 30, "old completion cannot clear or replace the newer buffer");
     }
     await service.destroy();
