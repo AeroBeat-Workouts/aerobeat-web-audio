@@ -246,6 +246,48 @@ try {
   if (!realGain.supported || !realGain.gainBuses || !realGain.frozen || realGain.createdGainCount !== 2 || JSON.stringify(realGain.defaults) !== JSON.stringify({ musicVolume: 0.5, sfxVolume: 0.5 }) || JSON.stringify(realGain.initialGainValues) !== JSON.stringify([0.5, 0.5]) || JSON.stringify(realGain.applied) !== JSON.stringify({ musicVolume: 0, sfxVolume: 1 }) || JSON.stringify(realGain.appliedGainValues) !== JSON.stringify([0, 1]) || !realGain.gainConnections.every(connections => connections.length === 1 && connections[0]) || realGain.gainDisconnectCalls.some(calls => calls !== 1) || realGain.callerContextState === "closed" || realGain.statusKeys.includes("musicVolume") || realGain.statusKeys.includes("sfxVolume")) {
     throw new Error(`Real browser GainNode/private mix proof failed: ${JSON.stringify(realGain)}`);
   }
+  // Genuine locally encoded 440 Hz WAV: native analyser must see 440 Hz at both
+  // speeds, not BufferSource's 330/550 Hz resampling. No server song storage.
+  const pitch = await page.evaluate(async modulePath => {
+    const { createAeroWebAudioService } = /** @type {typeof import('../src/index.js')} */ (await import(modulePath));
+    const sampleRate = 44100, length = sampleRate * 3;
+    const wav = new ArrayBuffer(44 + length * 2), view = new DataView(wav);
+    const text = (offset, value) => { for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i)); };
+    text(0, 'RIFF'); view.setUint32(4, 36 + length * 2, true); text(8, 'WAVE'); text(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data'); view.setUint32(40, length * 2, true);
+    for (let i = 0; i < length; i++) view.setInt16(44 + i * 2, Math.round(Math.sin(2 * Math.PI * 440 * i / sampleRate) * 12000), true);
+    const context = new AudioContext(), analyser = context.createAnalyser();
+    analyser.fftSize = 32768; analyser.smoothingTimeConstant = 0;
+    const createMediaSource = context.createMediaElementSource.bind(context);
+    /** @type {HTMLMediaElement[]} */
+    const media = [];
+    Object.defineProperty(context, 'createMediaElementSource', { value: element => {
+      media.push(element); const node = createMediaSource(element), connect = node.connect.bind(node);
+      Object.defineProperty(node, 'connect', { value: destination => { const result = connect(destination); connect(analyser); return result; } });
+      return node;
+    } });
+    const service = createAeroWebAudioService({ audioContext: /** @type {import('../src/index.js').AudioContextAdapter} */ (/** @type {unknown} */ (context)) });
+    const loaded = await service.load({ id: 'pitch-tone', kind: 'array-buffer', label: 'Local original 440Hz WAV', arrayBuffer: wav, contentType: 'audio/wav' });
+    const results = [];
+    try {
+      for (const rate of [.75, 1.25]) {
+        await service.stop(); service.setPlaybackRate(rate); await service.play();
+        const before = service.getClockSnapshot();
+        await new Promise(resolve => setTimeout(resolve, 900));
+        const after = service.getClockSnapshot(), bins = new Float32Array(analyser.frequencyBinCount);
+        analyser.getFloatFrequencyData(bins);
+        let peak = -Infinity, peakIndex = 0;
+        for (let i = Math.floor(200 * analyser.fftSize / context.sampleRate); i < Math.ceil(800 * analyser.fftSize / context.sampleRate); i++) if (bins[i] > peak) { peak = bins[i]; peakIndex = i; }
+        results.push({ rate, nativeRate: media[0]?.playbackRate, preservesPitch: media[0]?.preservesPitch, hz: peakIndex * context.sampleRate / analyser.fftSize, peak, ratio: (after.positionSeconds - before.positionSeconds) / (after.contextTimeSeconds - before.contextTimeSeconds), before, after });
+        await service.pause();
+        const paused = service.getClockSnapshot(); await new Promise(resolve => setTimeout(resolve, 80));
+        if (Math.abs(service.getClockSnapshot().positionSeconds - paused.positionSeconds) > .001) throw new Error('Native paused clock advanced');
+        await service.seek(.25); await service.play();
+        if (Math.abs(service.getClockSnapshot().positionSeconds - .25) > .05) throw new Error('Native seek did not preserve actual position');
+      }
+      return { loaded: loaded.status.state, results };
+    } finally { await service.destroy(); await context.close(); }
+  }, '/src/index.js');
+  if (pitch.loaded !== 'ready' || pitch.results.length !== 2 || pitch.results.some(row => row.preservesPitch !== true || row.nativeRate !== row.rate || !Number.isFinite(row.peak) || Math.abs(row.hz - 440) > 12 || Math.abs(row.ratio - row.rate) > .1)) throw new Error(`Genuine native pitch/speed regression: ${JSON.stringify(pitch)}`);
   const realTail = await page.evaluate(async modulePath => {
     const { createAeroWebAudioService } = /** @type {typeof import("../src/index.js")} */ (await import(modulePath));
     const context = new AudioContext();
@@ -253,7 +295,8 @@ try {
     const music = context.createBuffer(1, Math.round(context.sampleRate * 0.06), context.sampleRate);
     const originalDecode = context.decodeAudioData.bind(context);
     Object.defineProperty(context, "decodeAudioData", { value: async () => music });
-    const service = createAeroWebAudioService({ audioContext: /** @type {import("../src/index.js").AudioContextAdapter} */ (/** @type {unknown} */ (context)) });
+    // This existing tail unit seam deliberately injects a decoded buffer for non-audio bytes.
+    const service = createAeroWebAudioService({ mediaElementFactory: () => undefined, audioContext: /** @type {import("../src/index.js").AudioContextAdapter} */ (/** @type {unknown} */ (context)) });
     await service.load({ id: "browser-short-tail", kind: "array-buffer", label: "Browser short tail", arrayBuffer: new Uint8Array([1, 2, 3]).buffer }, { minimumDurationSeconds: 0.26 });
     const metadataDuration = service.getSource()?.durationSeconds;
     /** @type {{ when: number, duration: number | undefined, loop: boolean }[]} */
@@ -287,7 +330,8 @@ try {
     await context.resume();
     const shortBuffer = context.createBuffer(1, Math.round(context.sampleRate * 0.08), context.sampleRate);
     Object.defineProperty(context, "decodeAudioData", { value: async () => shortBuffer });
-    const service = createAeroWebAudioService({ audioContext: /** @type {import("../src/index.js").AudioContextAdapter} */ (/** @type {unknown} */ (context)) });
+    // This existing tail unit seam deliberately injects a decoded buffer for non-audio bytes.
+    const service = createAeroWebAudioService({ mediaElementFactory: () => undefined, audioContext: /** @type {import("../src/index.js").AudioContextAdapter} */ (/** @type {unknown} */ (context)) });
     const source = { id: "switch-tail", kind: "array-buffer", label: "Switch", arrayBuffer: new Uint8Array([4, 5, 6]).buffer };
     await service.load(/** @type {import("../src/index.js").AudioSourceDescriptorInput} */ (source));
     const ready = service.ensureMinimumDurationSeconds(0.18);
