@@ -17,6 +17,210 @@ import {
 const SHA_256_A = "a".repeat(64);
 const SHA_256_B = "b".repeat(64);
 
+/**
+ * Test-only view of the private seam; deliberately absent from public types.
+ * @typedef {Object} NextSourcePreparation
+ * @property {(input: import("@aerobeat/web-audio").AudioSourceDescriptorInput, options?: {signal?: AbortSignal}) => Promise<object>} prepare
+ * @property {(token: unknown, input: import("@aerobeat/web-audio").AudioSourceDescriptorInput, options?: import("@aerobeat/web-audio").AudioLoadOptions) => Promise<import("@aerobeat/web-audio").AudioOperationResult | null>} consume
+ * @property {() => void} clear
+ */
+
+/** @param {import("@aerobeat/web-audio").AeroWebAudioService} service @returns {NextSourcePreparation} */
+function nextSourcePreparation(service) {
+  const descriptor = Object.getOwnPropertyDescriptor(service, Symbol.for("aerobeat.web-audio.internal-next-source"));
+  assert.equal(descriptor?.enumerable, false);
+  return descriptor?.value;
+}
+
+test("private preparation leaves playing source, node, clock, lease and status untouched; consume once uses current minimum", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 30 });
+  const service = createAeroWebAudioService({ audioContext });
+  const preparation = nextSourcePreparation(service);
+  await service.load(createArrayBufferSource("current"));
+  await service.play();
+  audioContext.advance(4);
+  const before = service.getStatus();
+  const source = service.getSource();
+  const clock = service.getClockSnapshot();
+  const node = audioContext.createdNodes[0];
+  const next = createArrayBufferSource("next");
+  const token = await preparation.prepare(next);
+  assert.deepEqual(service.getStatus(), before);
+  assert.deepEqual(service.getSource(), source);
+  assert.deepEqual(service.getClockSnapshot(), clock);
+  assert.equal(audioContext.createdNodes.length, 1);
+  assert.equal(node?.stopped, false);
+  assert.deepEqual(Object.keys(token), []);
+  const consumed = await preparation.consume(token, next, { minimumDurationSeconds: 45 });
+  assert.equal(consumed?.status.state, "ready");
+  assert.equal(consumed?.previousStatus.state, "playing");
+  assert.equal(consumed?.status.generation, before.generation + 1);
+  assert.equal(service.getSource()?.durationSeconds, 30);
+  assert.equal(service.getClockSnapshot().durationSeconds, 45);
+  assert.equal(service.getClockSnapshot().positionSeconds, 0);
+  assert.equal(audioContext.decodeCalls, 2, "only current load plus private preparation decode");
+  assert.equal(await preparation.consume(token, next), null);
+  await service.play();
+  assert.equal(audioContext.createdNodes.length, 3, "ordinary music plus silent minimum-duration tail");
+  await service.destroy();
+});
+
+test("consumed preparation retains exactly its buffer for stopped sibling relabel, never running swaps or unrelated loads", async () => {
+  const audioContext = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext });
+  const preparation = nextSourcePreparation(service);
+  const first = createArrayBufferSource("package-a");
+  const token = await preparation.prepare(first);
+  await preparation.consume(token, first);
+  await service.play();
+  const buffer = audioContext.createdNodes[0]?.buffer;
+  await service.stop();
+  const sibling = createArrayBufferSource("package-b");
+  await service.load(sibling, { minimumDurationSeconds: 51 });
+  assert.equal(service.getSource()?.id, "package-b");
+  assert.equal(service.getStatus().durationSeconds, 51);
+  assert.equal(audioContext.decodeCalls, 1);
+  await service.play();
+  assert.equal(audioContext.createdNodes[1]?.buffer, buffer);
+  await service.load(createArrayBufferSource("running-reselection"));
+  assert.equal(audioContext.decodeCalls, 2, "running swap is always an ordinary load");
+  await service.stop();
+  await service.load(sibling);
+  assert.equal(audioContext.decodeCalls, 3, "ordinary load retired the slot");
+  await service.destroy();
+});
+
+test("preparation hashes and decodes owned final encoded bytes, never a caller buffer", async () => {
+  const context = createFakeAudioContext();
+  const decoded = { duration: 17 };
+  /** @type {number[][]} */
+  const decodeInputs = [];
+  context.decodeAudioData = async bytes => { decodeInputs.push([...new Uint8Array(bytes)]); return decoded; };
+  const service = createAeroWebAudioService({ audioContext: context });
+  const preparation = nextSourcePreparation(service);
+  const input = { ...createArrayBufferSource("final"), expectedHash: { algorithm: /** @type {const} */ ("SHA-256"), value: "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81" } };
+  const token = await preparation.prepare(input);
+  assert.deepEqual(decodeInputs, [[1, 2, 3]]);
+  if (input.arrayBuffer) new Uint8Array(input.arrayBuffer)[0] = 9;
+  assert.equal(await preparation.consume(token, input), null, "mutating original bytes cannot change the owned verified identity");
+  const failed = await service.load(input);
+  assert.equal(failed.status.errorCode, "audio_hash_mismatch");
+  assert.equal(decodeInputs.length, 1);
+  await service.destroy();
+});
+
+test("private matching binds normalized expected hash AND exact bytes, not IDs or hash labels alone", async () => {
+  const audioContext = createFakeAudioContext();
+  let hashCalls = 0;
+  const service = createAeroWebAudioService({ audioContext, hashBytes: async () => { hashCalls += 1; return SHA_256_A; } });
+  const preparation = nextSourcePreparation(service);
+  const first = { ...createArrayBufferSource("a"), expectedHash: { algorithm: /** @type {const} */ ("SHA-256"), value: SHA_256_A.toUpperCase() } };
+  const token = await preparation.prepare(first);
+  const sibling = { ...createArrayBufferSource("b"), expectedHash: { algorithm: /** @type {const} */ ("SHA-256"), value: SHA_256_A } };
+  assert.equal((await preparation.consume(token, sibling))?.status.state, "ready");
+  assert.equal(hashCalls, 1);
+  await service.stop();
+  await service.load({ ...sibling, arrayBuffer: new Uint8Array([1, 2, 4]).buffer });
+  assert.equal(audioContext.decodeCalls, 2, "same hash label with different bytes cannot reuse buffer");
+  const nextToken = await preparation.prepare(first);
+  assert.equal(await preparation.consume(nextToken, { ...sibling, expectedHash: { algorithm: "SHA-256", value: SHA_256_B } }), null);
+  const mismatch = await service.load({ ...sibling, expectedHash: { algorithm: "SHA-256", value: SHA_256_B } });
+  assert.equal(mismatch.status.errorCode, "audio_hash_mismatch");
+  await service.destroy();
+});
+
+test("stale, foreign, cleared, aborted and mismatched tokens return null and ordinary load remains available", async () => {
+  const audioContext = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext });
+  const preparation = nextSourcePreparation(service);
+  const input = createArrayBufferSource("next");
+  const old = await preparation.prepare(input);
+  const current = await preparation.prepare(input);
+  assert.equal(await preparation.consume(old, input), null);
+  assert.equal(await preparation.consume({}, input), null);
+  assert.equal((await preparation.consume(current, input))?.status.state, "ready", "foreign token cannot steal current slot");
+  const cleared = await preparation.prepare(input);
+  preparation.clear();
+  assert.equal(await preparation.consume(cleared, input), null);
+  const controller = new AbortController();
+  const aborted = await preparation.prepare(input, { signal: controller.signal });
+  controller.abort();
+  assert.equal(await preparation.consume(aborted, input), null);
+  await assert.rejects(preparation.prepare(input, { signal: controller.signal }), { audioCode: "audio_operation_aborted" });
+  const abortedConsume = await preparation.prepare(input);
+  assert.equal(await preparation.consume(abortedConsume, input, { signal: controller.signal }), null);
+  assert.equal(await preparation.consume(abortedConsume, input), null, "aborted consumption invalidates its preparation");
+  const mismatch = await preparation.prepare(input);
+  assert.equal(await preparation.consume(mismatch, { ...input, arrayBuffer: new Uint8Array([4]).buffer }), null);
+  assert.equal((await service.load(input)).status.state, "ready");
+  const invalidated = await preparation.prepare(input);
+  await service.load(createArrayBufferSource("ordinary"));
+  assert.equal(await preparation.consume(invalidated, input), null);
+  await service.destroy();
+});
+
+test("hash/decode preparation failures and abort/destroy during decode never change active playback", async () => {
+  const audioContext = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext, hashBytes: async () => SHA_256_A });
+  await service.load(createArrayBufferSource("current"));
+  await service.play();
+  const before = service.getStatus();
+  const preparation = nextSourcePreparation(service);
+  await assert.rejects(preparation.prepare({ ...createArrayBufferSource("bad"), expectedHash: { algorithm: "SHA-256", value: SHA_256_B } }), { audioCode: "audio_hash_mismatch" });
+  assert.deepEqual(service.getStatus(), before);
+  assert.equal(audioContext.decodeCalls, 1, "failed hash never decodes");
+  const decode = audioContext.decodeAudioData;
+  audioContext.decodeAudioData = async () => { throw new Error("unsupported codec"); };
+  await assert.rejects(preparation.prepare(createArrayBufferSource("bad-codec")), { audioCode: "audio_decode_failed" });
+  assert.deepEqual(service.getStatus(), before);
+  audioContext.decodeAudioData = decode;
+  await service.destroy();
+  const deferred = createDeferredDecode();
+  const context = createFakeAudioContext({ decodeDeferred: deferred });
+  const pendingService = createAeroWebAudioService({ audioContext: context });
+  const pendingPreparation = nextSourcePreparation(pendingService);
+  const pending = pendingPreparation.prepare(createArrayBufferSource("pending"));
+  const rejected = assert.rejects(pending, { audioCode: "audio_operation_aborted" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.decodeCalls, 1, "destroy while the real service awaits decode");
+  await pendingService.destroy();
+  deferred.resolve({ duration: 30 });
+  await rejected;
+  assert.equal(pendingService.getStatus().state, "destroyed");
+  assert.equal(await pendingPreparation.consume({}, createArrayBufferSource("pending")), null);
+  await assert.rejects(pendingPreparation.prepare(createArrayBufferSource("pending")));
+});
+
+test("abort or replacement while preparation decode is pending retires only the old slot", async () => {
+  for (const action of ["abort", "replace", "ordinary-load"]) {
+    const context = createFakeAudioContext();
+    const service = createAeroWebAudioService({ audioContext: context });
+    const preparation = nextSourcePreparation(service);
+    await service.load(createArrayBufferSource("current"));
+    await service.play();
+    const before = service.getStatus();
+    const decode = context.decodeAudioData;
+    const deferred = createDeferredDecode();
+    context.decodeAudioData = async () => deferred.promise;
+    const controller = new AbortController();
+    const pending = preparation.prepare(createArrayBufferSource("old"), { signal: controller.signal });
+    const rejected = assert.rejects(pending, { audioCode: "audio_operation_aborted" });
+    await new Promise(resolve => setImmediate(resolve));
+    context.decodeAudioData = decode;
+    let replacement;
+    if (action === "abort") controller.abort();
+    else if (action === "replace") replacement = await preparation.prepare(createArrayBufferSource("replacement"));
+    else await service.load(createArrayBufferSource("ordinary"));
+    deferred.resolve({ duration: 99 });
+    await rejected;
+    if (action !== "ordinary-load") assert.deepEqual(service.getStatus(), before);
+    if (replacement) {
+      assert.equal((await preparation.consume(replacement, createArrayBufferSource("replacement")))?.status.durationSeconds, 30, "old completion cannot clear or replace the newer buffer");
+    }
+    await service.destroy();
+  }
+});
+
 test("audio facade reports unsupported without a browser AudioContext", () => {
   const service = createAeroWebAudioService();
 

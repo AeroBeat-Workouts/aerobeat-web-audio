@@ -228,6 +228,10 @@ export function createAeroWebAudioService(options = {}) {
   /** @type {AudioGainNodeAdapter | undefined} */
   let sfxGainNode;
   const gainBusesReady = initializeGainBuses();
+  // One next-source slot, retained after consumption only for stopped sibling
+  // re-selection. Neither tokens nor decoded buffers enter the public contract.
+  /** @type {{ token: object, descriptor: AudioSourceDescriptor, bytes: ArrayBuffer | undefined, buffer: AudioBufferAdapter | undefined, controller: AbortController, cleanup: () => void, consumed: boolean } | undefined} */
+  let nextSource;
 
   const visibilityListener = () => {
     void setDocumentHidden(Boolean(visibilityTarget?.hidden));
@@ -247,8 +251,8 @@ export function createAeroWebAudioService(options = {}) {
     gainBuses: gainBusesReady
   });
 
-  return Object.freeze({
-    serviceId: "aero.audio.clock",
+  const service = {
+    serviceId: /** @type {const} */ ("aero.audio.clock"),
     getStatus,
     getCapabilities() {
       return capabilities;
@@ -272,7 +276,87 @@ export function createAeroWebAudioService(options = {}) {
       return clock.snapshot(contextTime());
     },
     destroy
+  };
+  Object.defineProperty(service, Symbol.for("aerobeat.web-audio.internal-next-source"), {
+    value: Object.freeze({ prepare: prepareNextSource, consume: consumeNextSource, clear: clearNextSource }),
+    enumerable: false
   });
+  return Object.freeze(service);
+
+  function clearNextSource() {
+    const previous = nextSource;
+    nextSource = undefined;
+    previous?.controller.abort();
+    previous?.cleanup();
+  }
+
+  /**
+   * @param {AudioSourceDescriptorInput} input
+   * @param {{ signal?: AbortSignal }} [prepareOptions]
+   * @returns {Promise<object>}
+   */
+  async function prepareNextSource(input, prepareOptions = {}) {
+    clearNextSource();
+    if (destroyed || !audioContext) throw createAudioFailure(destroyed ? "audio_destroyed" : "audio_context_failed", "Audio preparation unavailable");
+    const descriptor = createAudioSourceDescriptor(input);
+    if (descriptor.kind !== "array-buffer") throw new TypeError("Next-source preparation requires final encoded array-buffer bytes");
+    const linked = createLinkedAbortController(prepareOptions.signal);
+    const slot = { token: Object.freeze({}), descriptor, bytes: /** @type {ArrayBuffer | undefined} */ (undefined), buffer: /** @type {AudioBufferAdapter | undefined} */ (undefined), controller: linked.controller, cleanup: linked.cleanup, consumed: false };
+    nextSource = slot;
+    const invalidate = () => { if (nextSource === slot) clearNextSource(); };
+    linked.controller.signal.addEventListener("abort", invalidate, { once: true });
+    slot.cleanup = () => {
+      linked.controller.signal.removeEventListener("abort", invalidate);
+      linked.cleanup();
+    };
+    try {
+      slot.bytes = await resolveEncodedBytes(input, descriptor, linked.controller.signal);
+      slot.buffer = await decodeEncodedBytes(slot.bytes, descriptor, linked.controller.signal);
+      throwIfAborted(linked.controller.signal);
+      if (nextSource !== slot) throw createAbortFailure();
+      return slot.token;
+    } catch (cause) {
+      if (nextSource === slot) clearNextSource();
+      throw cause;
+    }
+  }
+
+  /**
+   * IDs and labels belong to validated packages, not encoded-audio identity.
+   * Exact bytes AND the normalized hash expectation must match the owned slot.
+   * @param {AudioSourceDescriptorInput} input
+   * @param {AudioSourceDescriptor} descriptor
+   * @returns {boolean}
+   */
+  function matchesNextSource(input, descriptor) {
+    const slot = nextSource;
+    if (!slot?.bytes || !slot.buffer || slot.controller.signal.aborted || descriptor.kind !== "array-buffer" || !input.arrayBuffer) return false;
+    if (descriptor.expectedHash?.value !== slot.descriptor.expectedHash?.value) return false;
+    const bytes = new Uint8Array(input.arrayBuffer);
+    const owned = new Uint8Array(slot.bytes);
+    if (bytes.length !== owned.length) return false;
+    for (let index = 0; index < bytes.length; index += 1) {
+      if (bytes[index] !== owned[index]) return false;
+    }
+    return true;
+  }
+
+  /**
+   * @param {unknown} token
+   * @param {AudioSourceDescriptorInput} input
+   * @param {AudioLoadOptions} [loadOptions]
+   * @returns {Promise<AudioOperationResult | null>}
+   */
+  async function consumeNextSource(token, input, loadOptions = {}) {
+    const slot = nextSource;
+    if (!slot || slot.consumed || slot.token !== token || destroyed) return null;
+    if (loadOptions.signal?.aborted) { clearNextSource(); return null; }
+    let descriptor;
+    try { descriptor = createAudioSourceDescriptor(input); } catch { clearNextSource(); return null; }
+    if (!matchesNextSource(input, descriptor)) { clearNextSource(); return null; }
+    slot.consumed = true;
+    return loadInternal(input, loadOptions, slot.buffer);
+  }
 
   /** @returns {AudioServiceStatus} */
   function getStatus() {
@@ -319,6 +403,26 @@ export function createAeroWebAudioService(options = {}) {
    * @returns {Promise<AudioOperationResult>}
    */
   async function load(sourceInput, loadOptions = {}) {
+    // Only a buffer originating in private preparation can survive this exact,
+    // stopped re-selection. Playing/paused and unrelated loads remain ordinary.
+    if (!audioContext || destroyed) {
+      clearNextSource();
+      return loadInternal(sourceInput, loadOptions);
+    }
+    const descriptor = createAudioSourceDescriptor(sourceInput);
+    const reusable = state === "stopped" && nextSource?.consumed && decodedBuffer === nextSource.buffer && matchesNextSource(sourceInput, descriptor)
+      ? nextSource.buffer : undefined;
+    if (!reusable) clearNextSource();
+    return loadInternal(sourceInput, loadOptions, reusable);
+  }
+
+  /**
+   * @param {AudioSourceDescriptorInput} sourceInput
+   * @param {AudioLoadOptions} loadOptions
+   * @param {AudioBufferAdapter | undefined} [preparedBuffer]
+   * @returns {Promise<AudioOperationResult>}
+   */
+  async function loadInternal(sourceInput, loadOptions, preparedBuffer) {
     const previousStatus = getStatus();
     if (!audioContext || destroyed) {
       setTerminalError(destroyed ? "audio_destroyed" : "audio_context_failed", destroyed ? "Audio service is destroyed" : "Web Audio API unavailable in this browser context");
@@ -354,25 +458,9 @@ export function createAeroWebAudioService(options = {}) {
         state = "ready";
         return result(previousStatus, false);
       }
-      const bytes = await resolveEncodedBytes(sourceInput, descriptor, linked.controller.signal);
-      if (isGenerationStale(currentGeneration)) {
-        return result(previousStatus, true);
-      }
-      throwIfAborted(linked.controller.signal);
-      await verifyExpectedHash(bytes, descriptor);
-      if (isGenerationStale(currentGeneration)) {
-        return result(previousStatus, true);
-      }
-      throwIfAborted(linked.controller.signal);
-      if (!audioContext.decodeAudioData) {
-        throw createAudioFailure("audio_decode_unsupported", "This Web Audio context cannot decode encoded audio bytes");
-      }
-      let nextBuffer;
-      try {
-        nextBuffer = await audioContext.decodeAudioData(bytes.slice(0));
-      } catch (decodeCause) {
-        throw createAudioFailure("audio_decode_failed", `Browser audio decode failed; file extensions such as .egg do not guarantee codec support${diagnosticSuffix(decodeCause)}`);
-      }
+      const nextBuffer = preparedBuffer ?? await decodeEncodedBytes(
+        await resolveEncodedBytes(sourceInput, descriptor, linked.controller.signal), descriptor, linked.controller.signal
+      );
       if (isGenerationStale(currentGeneration)) {
         return result(previousStatus, true);
       }
@@ -711,6 +799,7 @@ export function createAeroWebAudioService(options = {}) {
       return result(previousStatus, false);
     }
     destroyed = true;
+    clearNextSource();
     ++generation;
     ++operationId;
     loadController?.abort();
@@ -778,6 +867,30 @@ export function createAeroWebAudioService(options = {}) {
       }
     }
     throw createAudioFailure("audio_source_missing", "Audio source does not contain encoded bytes");
+  }
+
+  /**
+   * Shared ordinary-load and preparation checks against final encoded bytes.
+   * @param {ArrayBuffer} bytes
+   * @param {AudioSourceDescriptor} descriptor
+   * @param {AbortSignal} signal
+   * @returns {Promise<AudioBufferAdapter>}
+   */
+  async function decodeEncodedBytes(bytes, descriptor, signal) {
+    throwIfAborted(signal);
+    await verifyExpectedHash(bytes, descriptor);
+    throwIfAborted(signal);
+    if (!audioContext?.decodeAudioData) {
+      throw createAudioFailure("audio_decode_unsupported", "This Web Audio context cannot decode encoded audio bytes");
+    }
+    let buffer;
+    try {
+      buffer = await audioContext.decodeAudioData(bytes.slice(0));
+    } catch (cause) {
+      throw createAudioFailure("audio_decode_failed", `Browser audio decode failed; file extensions such as .egg do not guarantee codec support${diagnosticSuffix(cause)}`);
+    }
+    throwIfAborted(signal);
+    return buffer;
   }
 
   /**

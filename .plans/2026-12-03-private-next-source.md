@@ -1,0 +1,22 @@
+# Private next-source preparation
+
+Approved bounded audio producer slice for parent `kpb9-next-song-prefetch.md`; Bead aerobeat-web-assembly-kpb9 remains OPEN/C19, unchanged here.
+
+## Scope and execution
+1. Inspect existing load and lifecycle — complete.
+2. Add nonenumerable private Symbol prepare/consume/clear and one owned slot — complete.
+3. Exercise actual service with focused Node regressions and existing non-browser static/Node checks — complete.
+4. Document private seam and deliver explicit owned-file detached commit to parent — complete with this commit; no push. Parent retains integration and acceptance.
+
+Preparation resolves, verifies and decodes final array-buffer bytes without modifying active playback. Matching uses exact owned encoded bytes and normalized expected SHA-256, not package ID/label. Consumption uses ordinary load commit and then-current minimum. The consumed slot can retain that same decoded buffer for a stopped sibling re-selection only; unrelated loads, abort, replacement, clear and destroy retire it. No public API/type/export change, caller AudioBuffer, general cache, browser/build/hardware work or sibling edit.
+
+Source tests are this lane's evidence; screenshots are not applicable to this nonvisual producer seam. Parent owns real composed runtime/performance/visual acceptance. Documentation is this compact plan plus private implementation comments.
+
+## Handoff and results
+The seam is `service[Symbol.for('aerobeat.web-audio.internal-next-source')]`. `prepare(input, {signal})` rejects on failure and returns a frozen opaque token on success. `consume(token, input, loadOptions)` returns null for unavailable/stale/foreign/aborted/mismatched preparation; caller then uses ordinary load. Matching permits sibling IDs/labels to differ, but requires equal normalized expected-hash values (including optional-hash absence) and every encoded byte to match. Normal optional-hash behavior is preserved; no verification is bypassed. Preparation and ordinary loading share the same byte resolver/hash/decode helper; consumption and stopped reuse share the ordinary load commit/reset/minimum-duration path.
+
+After successful consumption, only normal `load` in state `stopped`, still using that exact prepared buffer, can reuse the slot. Ready/paused/playing re-loads decode normally and retire it. Keep the preparation signal alive through the late stopped sibling re-selection: abort/clear/replacement invalidates reuse even after consumption, without discarding the now-active buffer. No caller buffer or multi-source cache exists. Original encoded bytes are copied before hash/decode and cannot be changed through the input.
+
+Validation: `node --test .testbed/test/*.test.js` passes 42/42, zero skipped (7 new actual-service regressions). `npm run check:types`, `npm run check:jsdoc`, `npm run check:imports`, `npm run check:components`, `node --check src/audio-service.js`, and `git diff --check` pass. Coverage includes unchanged active state/node/clock/lease while warming, one-use/no-second-decode/current minimum, exact final bytes with real default SHA-256, hash/decode failure, mismatched hash/bytes, stale/foreign/clear/abort, replacement and destroy during pending decode, and stopped sibling buffer identity versus ordinary running re-load. No browser, console-browser check, build, remote or hardware work ran.
+
+The checkout initially lacked local dependencies (`tsc: not found`). An ignored checkout-local `node_modules` symlink reuses the existing canonical audio dependency directory; the standard self-link script creates only the ignored testbed package link here. No install, dependency metadata or sibling checkout change. Detached HEAD and explicit owned paths only; parent handles named branch/push and Bead state.
