@@ -124,6 +124,185 @@ test("audio facade decodes bytes and preserves clock continuity through play, pa
   assert.equal(service.getStatus().state, "stopped");
 });
 
+test("playback rate validates without coercion or state changes and rejects destroyed updates", async () => {
+  const context = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext: context });
+  assert.equal(service.getPlaybackRate(), 1);
+  await service.load(createArrayBufferSource("rate-validation"));
+  await service.play();
+  assert.equal(context.createdNodes[0]?.playbackRate.value, 1, "default audio speed is unchanged");
+  context.advance(2);
+  const before = service.getClockSnapshot();
+  for (const rate of [NaN, Infinity, -Infinity, "1", null, undefined, {}, true]) {
+    assert.throws(() => service.setPlaybackRate(/** @type {number} */ (rate)), TypeError);
+  }
+  for (const rate of [0.49, 1.51, 0, -1]) {
+    assert.throws(() => service.setPlaybackRate(rate), RangeError);
+  }
+  assert.equal(service.getPlaybackRate(), 1);
+  assert.deepEqual(service.getClockSnapshot(), before);
+  assert.equal(context.createdNodes.length, 1);
+  assert.equal(service.setPlaybackRate(0.5), 0.5);
+  assert.equal(service.setPlaybackRate(1.5), 1.5);
+  await service.destroy();
+  assert.throws(() => service.setPlaybackRate(1), /destroyed/u);
+  assert.equal(service.getPlaybackRate(), 1.5);
+});
+
+test("rate changes update the actual music parameter and reanchor the authoritative clock without restart", async () => {
+  const context = createFakeAudioContext({ decodedDurationSeconds: 60 });
+  const service = createAeroWebAudioService({ audioContext: context });
+  service.setPlaybackRate(0.5);
+  await service.load(createArrayBufferSource("rate-song"));
+  await service.play();
+  const music = context.createdNodes[0];
+  assert.equal(music?.playbackRate.value, 0.5);
+  context.advance(4);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2);
+  service.setPlaybackRate(1.5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2);
+  assert.equal(music?.playbackRate.value, 1.5);
+  assert.equal(context.createdNodes.length, 1);
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  await service.pause();
+  service.setPlaybackRate(0.5);
+  context.advance(8);
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  await service.play();
+  assert.equal(context.createdNodes.at(-1)?.offset, 5);
+  assert.equal(context.createdNodes.at(-1)?.playbackRate.value, 0.5);
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 6);
+  await service.seek(20);
+  assert.equal(context.createdNodes.at(-1)?.offset, 20);
+  assert.equal(context.createdNodes.at(-1)?.playbackRate.value, 0.5);
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 21);
+  await service.setDocumentHidden(true);
+  service.setPlaybackRate(1.5);
+  context.advance(8);
+  assert.equal(service.getClockSnapshot().positionSeconds, 21);
+  await service.setDocumentHidden(false);
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 24);
+  await service.pauseForLease();
+  service.setPlaybackRate(0.5);
+  await service.activateLease();
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 25);
+  await service.releaseLease();
+  service.setPlaybackRate(1.5);
+  await service.activateLease();
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 25, "released intent cannot auto-resume");
+  await service.stop();
+  assert.equal(service.getPlaybackRate(), 1.5);
+  await service.load(createArrayBufferSource("replacement-rate-song"));
+  await service.play();
+  assert.equal(context.createdNodes.at(-1)?.playbackRate.value, 1.5, "rate is per service, not per source");
+  context.advance(40);
+  context.createdNodes.at(-1)?.onended?.();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 60);
+  assert.equal(service.getClockSnapshot().playing, false);
+});
+
+test("rate-adjusted silent tails reschedule through changes, seeks and extension with stale ends retired", async () => {
+  const context = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext: context });
+  service.setPlaybackRate(0.5);
+  await service.load(createArrayBufferSource("rate-tail"), { minimumDurationSeconds: 4 });
+  await service.play();
+  const music = context.createdNodes[0];
+  const firstTail = context.createdNodes[1];
+  const staleEnd = firstTail?.onended;
+  assert.equal(firstTail?.startWhen, 4);
+  assert.equal(firstTail?.startDuration, 4);
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 1);
+  service.setPlaybackRate(1.5);
+  assert.equal(context.createdNodes[0], music, "music is never restarted on rate change");
+  assert.equal(firstTail?.stopped, true);
+  assert.equal(context.createdNodes[2]?.startWhen, 2 + 1 / 1.5);
+  assert.equal(context.createdNodes[2]?.startDuration, 2 / 1.5);
+  staleEnd?.();
+  assert.equal(service.getStatus().state, "playing");
+  await service.seek(3);
+  assert.equal(context.createdNodes.at(-1)?.startWhen, 2);
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 1 / 1.5);
+  service.setPlaybackRate(0.5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 3);
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 2);
+  service.ensureMinimumDurationSeconds(5);
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 4);
+  await service.pause();
+  await service.play();
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 4);
+  context.advance(4);
+  context.createdNodes.at(-1)?.onended?.();
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  assert.equal(service.getStatus().state, "stopped");
+  service.setPlaybackRate(1.5);
+  assert.equal(service.getClockSnapshot().playing, false, "rate changes never revive an ended source");
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+});
+
+test("changing rate at a tail deadline cannot retire its end and leave playback advancing", async () => {
+  const context = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext: context });
+  await service.load(createArrayBufferSource("rate-at-deadline"), { minimumDurationSeconds: 4 });
+  service.setPlaybackRate(0.5);
+  await service.play();
+  const pendingEnd = context.createdNodes[1]?.onended;
+  context.advance(8);
+  service.setPlaybackRate(1.5);
+  pendingEnd?.();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 4);
+  assert.equal(service.getClockSnapshot().playing, false);
+});
+
+test("rate changes during pending decode and resume use the latest speed without cancelling intent", async () => {
+  const decodeDeferred = createDeferredDecode();
+  const resumeDeferred = createDeferredVoid();
+  const context = createFakeAudioContext({ decodeDeferred, resumeDeferred });
+  const service = createAeroWebAudioService({ audioContext: context });
+  const loading = service.load(createArrayBufferSource("pending-rate"));
+  service.setPlaybackRate(0.5);
+  decodeDeferred.resolve({ duration: 10 });
+  assert.equal((await loading).stale, false);
+  const playing = service.play();
+  service.setPlaybackRate(1.5);
+  resumeDeferred.resolve();
+  assert.equal((await playing).stale, false);
+  assert.equal(context.createdNodes[0]?.playbackRate.value, 1.5);
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 3);
+});
+
+test("generated silence uses the same bounded rate-aware song clock without requiring audio nodes", async () => {
+  const context = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext: context });
+  await service.load({ id: "rate-silence", kind: "generated-silence", label: "Silence", durationSeconds: 10 });
+  service.setPlaybackRate(0.5);
+  await service.play();
+  context.advance(4);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2);
+  service.setPlaybackRate(1.5);
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  await service.pause();
+  service.setPlaybackRate(1);
+  context.advance(10);
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  await service.seek(8);
+  await service.play();
+  context.advance(4);
+  assert.equal(service.getClockSnapshot().positionSeconds, 10, "existing generated clock duration clamp remains intact");
+  assert.equal(context.createdNodes.length, 0);
+});
+
 test("Music and reserved SFX buses apply immediately and route every recreated source without clock jumps", async () => {
   const audioContext = createFakeAudioContext({ decodedDurationSeconds: 60 });
   const service = createAeroWebAudioService({ audioContext });
@@ -1061,6 +1240,7 @@ function createFakeAudioContext(options = {}) {
       /** @type {FakeBufferSource} */
       const node = {
         buffer: null,
+        playbackRate: { value: 1 },
         onended: null,
         started: false,
         stopped: false,

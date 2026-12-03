@@ -134,7 +134,7 @@ try {
         return node;
       },
       createBufferSource() {
-        const node = { buffer: null, onended: null, connections: [], disconnected: false, connect(target) { node.connections.push(target); }, start() {}, stop() {}, disconnect() { node.disconnected = true; } };
+        const node = { buffer: null, playbackRate: { value: 1 }, onended: null, connections: [], disconnected: false, connect(target) { node.connections.push(target); }, start() {}, stop() {}, disconnect() { node.disconnected = true; } };
         sourceNodes.push(node);
         return node;
       }

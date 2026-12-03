@@ -2,7 +2,7 @@
 
 import { sha256Hex } from "@aerobeat/web-hash";
 import { createAudioSourceDescriptor } from "./audio-source.js";
-import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
+import { createPlaybackClock, normalizePosition, validatePlaybackRate } from "./playback-clock.js";
 
 /** @typedef {import("./audio-source.js").AudioSourceDescriptorInput} AudioSourceDescriptorInput */
 /** @typedef {import("./audio-source.js").AudioSourceDescriptor} AudioSourceDescriptor */
@@ -74,6 +74,7 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
 /**
  * @typedef {Object} AudioBufferSourceNodeAdapter
  * @property {AudioBufferAdapter | null} buffer Decoded buffer.
+ * @property {AudioParamAdapter} playbackRate Buffer playback speed.
  * @property {boolean} [loop] Whether a silent scheduling buffer loops for its explicitly bounded duration.
  * @property {(() => void) | null} onended End callback.
  * @property {(destination: unknown) => void} connect Connects to a destination.
@@ -157,6 +158,8 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
  * @property {() => AudioSourceDescriptor | undefined} getSource Reads loaded source metadata without encoded bytes.
  * @property {() => AudioMixSnapshot} getMixSnapshot Reads immutable bounded Music/future-SFX gain values.
  * @property {(mix: AudioMixSnapshot) => AudioMixSnapshot} setMix Applies an exact bounded Music/future-SFX mix without restarting playback.
+ * @property {() => number} getPlaybackRate Reads playback speed (default one).
+ * @property {(rate: number) => number} setPlaybackRate Applies a finite speed from 0.5 through 1.5, preserving song position.
  * @property {(source: AudioSourceDescriptorInput, options?: AudioLoadOptions) => Promise<AudioOperationResult>} load Loads and decodes a source.
  * @property {(seconds: number) => AudioServiceStatus} ensureMinimumDurationSeconds Extends an already-decoded encoded source's clock duration, preserving transport intent and music playback.
  * @property {() => Promise<AudioOperationResult>} play Starts or resumes playback.
@@ -221,6 +224,7 @@ export function createAeroWebAudioService(options = {}) {
   let loadController;
   /** @type {string | undefined} */
   let ownedObjectUrl;
+  let playbackRate = 1;
   let musicVolume = 0.5;
   let sfxVolume = 0.5;
   /** @type {AudioGainNodeAdapter | undefined} */
@@ -258,6 +262,10 @@ export function createAeroWebAudioService(options = {}) {
     },
     getMixSnapshot,
     setMix,
+    getPlaybackRate() {
+      return playbackRate;
+    },
+    setPlaybackRate,
     load,
     ensureMinimumDurationSeconds,
     play,
@@ -314,6 +322,40 @@ export function createAeroWebAudioService(options = {}) {
   }
 
   /**
+   * @param {number} rate
+   * @returns {number}
+   */
+  function setPlaybackRate(rate) {
+    const nextRate = validatePlaybackRate(rate);
+    if (destroyed) throw new Error("Audio service is destroyed");
+    if (nextRate === playbackRate) return playbackRate;
+    const now = contextTime();
+    const position = clock.snapshot(now).positionSeconds;
+    try {
+      if (playbackNode) playbackNode.playbackRate.value = nextRate;
+      clock.setPlaybackRate(nextRate, now);
+      playbackRate = nextRate;
+      if (state === "playing") {
+        if (playbackDurationSeconds !== undefined && position >= playbackDurationSeconds) {
+          stopPlaybackNode();
+          finishNaturalPlayback(playbackDurationSeconds);
+        } else {
+          stopTailNode();
+          startTailNode(position, generation);
+        }
+      }
+    } catch (cause) {
+      // Never leave an advancing clock behind a failed audio update/schedule.
+      clock.pause(now);
+      stopPlaybackNode();
+      const failure = normalizeFailure(cause, false);
+      setTerminalError(failure.code, failure.message);
+      throw cause;
+    }
+    return playbackRate;
+  }
+
+  /**
    * @param {AudioSourceDescriptorInput} sourceInput
    * @param {AudioLoadOptions} [loadOptions]
    * @returns {Promise<AudioOperationResult>}
@@ -345,7 +387,7 @@ export function createAeroWebAudioService(options = {}) {
     playbackDurationSeconds = descriptor.durationSeconds;
     source = descriptor;
     ownedObjectUrl = descriptor.kind === "object-url" && descriptor.ownsObjectUrl ? descriptor.url : undefined;
-    clock = createPlaybackClock({ durationSeconds: descriptor.durationSeconds });
+    clock = createPlaybackClock({ durationSeconds: descriptor.durationSeconds, playbackRate });
     state = "loading";
     error = undefined;
 
@@ -380,7 +422,7 @@ export function createAeroWebAudioService(options = {}) {
       decodedBuffer = nextBuffer;
       source = Object.freeze({ ...descriptor, durationSeconds: normalizeDecodedDuration(nextBuffer.duration, descriptor.durationSeconds) });
       playbackDurationSeconds = Math.max(source.durationSeconds ?? 0, minimumDurationSeconds ?? 0);
-      clock = createPlaybackClock({ durationSeconds: playbackDurationSeconds });
+      clock = createPlaybackClock({ durationSeconds: playbackDurationSeconds, playbackRate });
       state = "ready";
       error = undefined;
       return result(previousStatus, false);
@@ -833,6 +875,7 @@ export function createAeroWebAudioService(options = {}) {
       finishNaturalPlayback(source?.durationSeconds ?? decodedBuffer?.duration ?? offsetSeconds);
     };
     try {
+      node.playbackRate.value = playbackRate;
       const playbackDestination = musicGainNode ?? audioContext.destination;
       if (playbackDestination !== undefined) {
         node.connect(playbackDestination);
@@ -859,8 +902,8 @@ export function createAeroWebAudioService(options = {}) {
     }
     const sampleRate = audioContext.sampleRate ?? 48000;
     const startTime = contextTime();
-    const tailStart = startTime + Math.max(0, decodedBuffer.duration - offsetSeconds);
-    const tailDuration = (playbackDurationSeconds ?? 0) - Math.max(decodedBuffer.duration, offsetSeconds);
+    const tailStart = startTime + Math.max(0, decodedBuffer.duration - offsetSeconds) / playbackRate;
+    const tailDuration = ((playbackDurationSeconds ?? 0) - Math.max(decodedBuffer.duration, offsetSeconds)) / playbackRate;
     /** @type {AudioBufferSourceNodeAdapter | undefined} */
     let node;
     try {
@@ -880,8 +923,8 @@ export function createAeroWebAudioService(options = {}) {
         }
         finishNaturalPlayback(playbackDurationSeconds ?? 0);
       };
-      // Starting after decoded EOF, with duration equal to the postlude,
-      // gives an onended event at exactly the declared minimum timeline time.
+      // The silent scheduler stays at rate one; convert song seconds to
+      // context seconds so its end matches the rate-adjusted song deadline.
       // A one-frame buffer cannot sustain that duration on its own: loop only
       // this disconnected silent source, never the actual music source.
       node.loop = true;

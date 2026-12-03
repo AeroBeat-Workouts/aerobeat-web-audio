@@ -16,6 +16,7 @@
  * @property {() => void} stop Stops and rewinds to zero.
  * @property {(positionSeconds: number, contextTimeSeconds: number) => void} seek Sets the current playback position.
  * @property {(durationSeconds: number) => void} extendDuration Extends the duration without changing playback phase or position.
+ * @property {(rate: number, contextTimeSeconds: number) => void} setPlaybackRate Changes progression rate without changing position.
  * @property {(contextTimeSeconds: number) => PlaybackClockSnapshot} snapshot Reads a clock snapshot.
  */
 
@@ -31,11 +32,12 @@
 /**
  * Creates a deterministic playback clock.
  *
- * @param {{ durationSeconds?: number }} [options]
+ * @param {{ durationSeconds?: number, playbackRate?: number }} [options]
  * @returns {PlaybackClock}
  */
 export function createPlaybackClock(options = {}) {
   let durationSeconds = options.durationSeconds;
+  let playbackRate = validatePlaybackRate(options.playbackRate ?? 1);
   let playing = false;
   let offsetSeconds = 0;
   let startedAtContextTimeSeconds = 0;
@@ -66,6 +68,12 @@ export function createPlaybackClock(options = {}) {
       }
       durationSeconds = Math.max(durationSeconds ?? 0, nextDurationSeconds);
     },
+    setPlaybackRate(rate, contextTimeSeconds) {
+      const nextRate = validatePlaybackRate(rate);
+      offsetSeconds = normalizePosition(currentPosition(contextTimeSeconds), durationSeconds);
+      startedAtContextTimeSeconds = normalizeContextTime(contextTimeSeconds);
+      playbackRate = nextRate;
+    },
     snapshot(contextTimeSeconds) {
       const safeContextTime = normalizeContextTime(contextTimeSeconds);
       const positionSeconds = normalizePosition(currentPosition(safeContextTime), durationSeconds);
@@ -85,8 +93,22 @@ export function createPlaybackClock(options = {}) {
    */
   function currentPosition(contextTimeSeconds) {
     const safeContextTime = normalizeContextTime(contextTimeSeconds);
-    return playing ? offsetSeconds + safeContextTime - startedAtContextTimeSeconds : offsetSeconds;
+    return playing ? offsetSeconds + (safeContextTime - startedAtContextTimeSeconds) * playbackRate : offsetSeconds;
   }
+}
+
+/**
+ * @param {number} rate
+ * @returns {number}
+ */
+export function validatePlaybackRate(rate) {
+  if (typeof rate !== "number" || !Number.isFinite(rate)) {
+    throw new TypeError("Playback rate must be a finite number");
+  }
+  if (rate < 0.5 || rate > 1.5) {
+    throw new RangeError("Playback rate must be within 0.5–1.5");
+  }
+  return rate;
 }
 
 /**
