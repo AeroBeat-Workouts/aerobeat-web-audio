@@ -65,13 +65,19 @@ test("private preparation leaves playing source, node, clock, lease and status u
   await service.destroy();
 });
 
-test("consumed preparation retains exactly its buffer for stopped sibling relabel, never running swaps or unrelated loads", async () => {
+test("consumed preparation retains exactly its buffer for ready/stopped sibling relabel, never running swaps or unrelated loads", async () => {
   const audioContext = createFakeAudioContext();
   const service = createAeroWebAudioService({ audioContext });
   const preparation = nextSourcePreparation(service);
   const first = createArrayBufferSource("package-a");
   const token = await preparation.prepare(first);
   await preparation.consume(token, first);
+  assert.equal(service.getStatus().state, "ready");
+  await service.load(createArrayBufferSource("ready-sibling"), { minimumDurationSeconds: 20 });
+  assert.equal(service.getSource()?.id, "ready-sibling");
+  assert.equal(service.getStatus().durationSeconds, 30);
+  assert.equal(audioContext.decodeCalls, 1, "late adaptive sibling before first playback reuses preparation without an explicit stop");
+  assert.equal(audioContext.createdNodes.length, 0);
   await service.play();
   const buffer = audioContext.createdNodes[0]?.buffer;
   await service.stop();
@@ -87,6 +93,26 @@ test("consumed preparation retains exactly its buffer for stopped sibling relabe
   await service.stop();
   await service.load(sibling);
   assert.equal(audioContext.decodeCalls, 3, "ordinary load retired the slot");
+  await service.destroy();
+});
+
+test("paused sibling reload remains ordinary and retires prepared-buffer reuse", async () => {
+  const context = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext: context });
+  const preparation = nextSourcePreparation(service);
+  const input = createArrayBufferSource("first");
+  const token = await preparation.prepare(input);
+  await preparation.consume(token, input);
+  await service.play();
+  const firstBuffer = context.createdNodes[0]?.buffer;
+  await service.pause();
+  await service.load(createArrayBufferSource("paused-sibling"));
+  assert.equal(context.decodeCalls, 2);
+  await service.play();
+  assert.notEqual(context.createdNodes[1]?.buffer, firstBuffer);
+  await service.stop();
+  await service.load(input);
+  assert.equal(context.decodeCalls, 3, "paused reload retired the consumed slot");
   await service.destroy();
 });
 

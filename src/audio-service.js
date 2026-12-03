@@ -228,7 +228,7 @@ export function createAeroWebAudioService(options = {}) {
   /** @type {AudioGainNodeAdapter | undefined} */
   let sfxGainNode;
   const gainBusesReady = initializeGainBuses();
-  // One next-source slot, retained after consumption only for stopped sibling
+  // One next-source slot, retained after consumption only for ready/stopped sibling
   // re-selection. Neither tokens nor decoded buffers enter the public contract.
   /** @type {{ token: object, descriptor: AudioSourceDescriptor, bytes: ArrayBuffer | undefined, buffer: AudioBufferAdapter | undefined, controller: AbortController, cleanup: () => void, consumed: boolean } | undefined} */
   let nextSource;
@@ -404,13 +404,13 @@ export function createAeroWebAudioService(options = {}) {
    */
   async function load(sourceInput, loadOptions = {}) {
     // Only a buffer originating in private preparation can survive this exact,
-    // stopped re-selection. Playing/paused and unrelated loads remain ordinary.
+    // ready/stopped re-selection. Playing/paused and unrelated loads remain ordinary.
     if (!audioContext || destroyed) {
       clearNextSource();
       return loadInternal(sourceInput, loadOptions);
     }
     const descriptor = createAudioSourceDescriptor(sourceInput);
-    const reusable = state === "stopped" && nextSource?.consumed && decodedBuffer === nextSource.buffer && matchesNextSource(sourceInput, descriptor)
+    const reusable = (state === "ready" || state === "stopped") && nextSource?.consumed && decodedBuffer === nextSource.buffer && matchesNextSource(sourceInput, descriptor)
       ? nextSource.buffer : undefined;
     if (!reusable) clearNextSource();
     return loadInternal(sourceInput, loadOptions, reusable);
