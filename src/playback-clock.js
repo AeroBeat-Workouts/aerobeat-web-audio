@@ -85,7 +85,7 @@ export function createPlaybackClock(options = {}) {
    */
   function currentPosition(contextTimeSeconds) {
     const safeContextTime = normalizeContextTime(contextTimeSeconds);
-    return playing ? offsetSeconds + safeContextTime - startedAtContextTimeSeconds : offsetSeconds;
+    return playing ? offsetSeconds + (safeContextTime - startedAtContextTimeSeconds) : offsetSeconds;
   }
 }
 

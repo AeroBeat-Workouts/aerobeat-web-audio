@@ -1,0 +1,28 @@
+# Preserve the exact held audio position on resume
+
+Approved by C4 pico/session-43415b9f-d800-4133-977e-393b093a76a8 at10:58ET. Owner Lead71. Bead aerobeat-web-assembly-vzbl.19.1 in existing assembly ledger; this audio repo has no Beads database. Initial mainc74fcb0 clean/pushed; no other active audio owner. Do not edit any frozen consumer directly.
+
+## Diagnosis
+
+- Problem: normal pause/resume can make the authoritative audio clock move backward by one floating-point bit.
+- Observed symptom: actual R2/ac4/SDK972 normal VR case20261205T155304Z-3566068 passes all12bearings/11cue-cut cycles, then cue12resume reports123.624s followed by123.62399999999998s. The unchanged SDK correctly pauses with audio_clock_rollback. Actual local result4897 contains that trace. No package or decoded-audio change caused it.
+- Expected: resume at the same AudioContext time must exactly preserve the held offset; advancing context must advance it. Genuine context rollback must remain visible.
+- Execution path: normal transport seek/play -> audio service -> createPlaybackClock.currentPosition88 -> public clock snapshot -> strict gameplay monotonic guard705.
+- Root cause: offsetSeconds + safeContextTime - startedAtContextTimeSeconds is left-associated. Adding a large held offset before subtracting the same small context time loses precision. Calculate elapsed context first, then add it to the held offset.
+- Alternatives: assembly already seeks gameplay to the actual audio snapshot. Retiming R2, selecting easier sample times, adding SDK epsilon, clamping fabricated clock samples or weakening rollback would hide the source defect. All are out of scope.
+- Previous attempts: no audio code patch yet. Earlier native stops were two separately diagnosed test-observer shape/Euler faults; current failure is real clock output.
+- Remaining unknown: complete24cues/natural playback/transport needs the corrected built consumer; source checks alone are not installed proof.
+
+## Minimal execution plan
+
+1. Add one public createPlaybackClock regression using actual123.624s/context5.621333333333333, exact resume equality, forward progress and visible genuine rollback. Observe RED before the source change.
+2. Change only offset + context - start to offset + (context - start). Preserve all normalization, durations, playback, rate and SDK policies.
+3. Run existing audio unit/type/JSDoc/import/component checks. No unrelated browser fixture pass: genuine affected-browser proof is the rebuilt .19 normal VR case.
+4. Record results here; commit/push current main. Send exact fix/pin to Integration467 so normal players receive it too.
+5. Repin ONLY audio in the separate .19 consumer (SDK972 and all other pins retained), rebuild, rerun actual R2 normal chooser/VR24cues/natural timeline/transport/cleanup. Keep actual R2 package/audio bytes unchanged. Close the bug only with relevant results; no installed/physical comfort claim.
+
+## Results
+
+11:03ET: focused public-clock regression reproduced EXACT actual native123.62399999999998 versus123.624 failure before the source change. After adding only the arithmetic parentheses, all36existing/new audio units PASS,0fail/0skip; type/JSDoc/public-import/component checks and gitdiff--check PASS (job1014collected). Genuine backward context remains observable; no epsilon or fabricated clamp was added. Broader console fixture not rerun because the actual rebuilt .19 browser is the relevant next boundary.
+
+Next: commit/push this coherent source fix, send Integration the exact fix, repin ONLY audio/rebuild .19 and run actual R2 normal24cue/transport case. No installed/native-final/physical PASS from these source checks. No live owned native/browser job after1012 cleanup; standing SparkD claim remains assigned to .19.
