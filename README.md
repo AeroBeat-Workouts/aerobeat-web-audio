@@ -7,7 +7,7 @@ Per-game Web Audio playback, authoritative clock, and lifecycle service for Aero
 This package owns browser audio resources for one connected game instance:
 
 - encoded audio fetch, byte intake, optional SHA-256 verification, and browser decode;
-- one-shot `AudioBufferSourceNode` recreation across play, pause, and seek;
+- private native media playback of verified original bytes with pitch-preserving speed, plus a 1x decoded-buffer fallback;
 - service-owned Music and reserved future-SFX gain buses with strict bounded mix control;
 - deterministic gameplay-clock snapshots based on `AudioContext.currentTime`;
 - autoplay/suspended-context capability and failure truth;
@@ -38,9 +38,15 @@ URL and object-URL inputs use CORS-mode fetch through an injectable adapter. Blo
 
 A file extension is provenance metadata, not a codec contract. In particular, `.egg` bytes are passed to `decodeAudioData`; unsupported encoding is reported as a decode failure rather than guessed from the extension.
 
+### Playback speed
+
+`getPlaybackRate()` defaults to `1`. `setPlaybackRate(rate)` accepts finite numbers from `0.5` through `1.5`, without coercion, preserving position and transport intent. Encoded playback uses a private Blob URL made from the original verified bytes and native media with explicit `preservesPitch = true`, routed through the Music bus. No upload, server processing, re-encoding or DSP dependency is involved. Native media `currentTime` is authoritative, including buffering and seeking stalls. Unsupported non-1x playback refuses with `audio_pitch_preservation_unavailable` before changing playback; decoded-buffer fallback is 1x only. Generated silence uses the same bounded rate-aware clock.
+
+Private prepared-token consumption and ready/stopped exact-byte sibling re-selection retain verified encoded bytes and decoded duration without repeating fetch, verification or decode. Native playback does not retain the prepared PCM song beside its native decoder. Tokens and bytes never enter public source metadata.
+
 ### Clock authority
 
-`getClockSnapshot()` is the public timing authority. It derives position from explicit clock offsets and `AudioContext.currentTime`, freezes before context suspension, and continues from the exact frozen position after visibility or lease resumption. By default its duration is decoded audio duration. For encoded audio only, `load(source, { minimumDurationSeconds })` accepts an optional finite number from 0 through 86400: the effective clock/status duration is the greater of decoded duration and the caller's minimum. `getSource().durationSeconds` remains decoded music duration; no encoded bytes, digest or actual music node are extended. A one-frame, unconnected looped silent source scheduled on the AudioContext keeps the clock playing after music ends, then stops it at the effective duration. Seeking, pausing, visibility and lease transitions recreate or retire that source; without the option playback remains unchanged. The caller must calculate any required scoring clearance—the audio service does not infer chart timing. Contexts unable to create a silent buffer reject the option before replacing a loaded source. After decoding, `ensureMinimumDurationSeconds(seconds)` accepts the same bounded number and synchronously returns the current status. It extends but never shortens the effective duration, without re-decoding, restarting the music node or changing position/playing intent; while playing, only the old silent tail is retired and rescheduled. It also works while ready or paused (including visibility/lease pauses), and after stop/rewind. It rejects an unloaded, generated-silence, failed, destroyed or naturally ended source; an already-ended clock cannot be revived by declaring a longer score deadline. Assembly can call it after selecting each variant and must do so before an earlier natural end. Wall time is not gameplay timing authority.
+`getClockSnapshot()` is the public timing authority. For native encoded music it reads actual media time; for decoded-buffer fallback, generated silence and the silent postlude it derives position from explicit offsets and rate-adjusted `AudioContext.currentTime`. It freezes before context suspension and continues from the exact frozen position after visibility or lease resumption. By default its duration is decoded audio duration. For encoded audio only, `load(source, { minimumDurationSeconds })` accepts an optional finite number from 0 through 86400: the effective clock/status duration is the greater of decoded duration and the caller's minimum. `getSource().durationSeconds` remains decoded music duration; no encoded bytes, digest or actual music node are extended. A one-frame, unconnected looped silent source scheduled on the AudioContext keeps the clock playing after music ends, then stops it at the effective duration. Native playback schedules this postlude only at actual media EOF, never at an estimated deadline that could overtake a stall; its context-time duration follows the selected speed. Seeking, pausing, visibility and lease transitions recreate or retire that source; without the option playback remains unchanged. The caller must calculate any required scoring clearance—the audio service does not infer chart timing. Contexts unable to create a silent buffer reject the option before replacing a loaded source. After decoding, `ensureMinimumDurationSeconds(seconds)` accepts the same bounded number and synchronously returns the current status. It extends but never shortens the effective duration, without re-decoding, restarting the music node or changing position/playing intent; while playing, only the old silent tail is retired and rescheduled. It also works while ready or paused (including visibility/lease pauses), and after stop/rewind. It rejects an unloaded, generated-silence, failed, destroyed or naturally ended source; an already-ended clock cannot be revived by declaring a longer score deadline. Assembly can call it after selecting each variant and must do so before an earlier natural end. Wall time is not gameplay timing authority.
 
 ### Visibility and leases
 
@@ -82,6 +88,8 @@ Do not commit installed `node_modules`, generated testbed links, decoded buffers
 ## Validation
 
 ```bash
+npm install
+npm run testbed:link-self
 npm run check
 npm test
 npm run test:browser

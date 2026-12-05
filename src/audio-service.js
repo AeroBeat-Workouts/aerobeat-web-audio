@@ -2,7 +2,11 @@
 
 import { sha256Hex } from "@aerobeat/web-hash";
 import { createAudioSourceDescriptor } from "./audio-source.js";
-import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
+import { createPitchPreservingSource, createBrowserMediaElement } from "./pitch-preserving-source.js";
+/** @typedef {import('./pitch-preserving-source.js').AudioMediaElementAdapter} AudioMediaElementAdapter */
+/** @typedef {import('./pitch-preserving-source.js').AudioMediaSourceNodeAdapter} AudioMediaSourceNodeAdapter */
+/** @typedef {import('./pitch-preserving-source.js').PitchPreservingSource} PitchPreservingSource */
+import { createPlaybackClock, normalizePosition, validatePlaybackRate } from "./playback-clock.js";
 
 /** @typedef {import("./audio-source.js").AudioSourceDescriptorInput} AudioSourceDescriptorInput */
 /** @typedef {import("./audio-source.js").AudioSourceDescriptor} AudioSourceDescriptor */
@@ -13,7 +17,7 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
 /** @typedef {"unknown" | "allowed" | "blocked" | "unavailable"} AudioAutoplayState */
 /** @typedef {"visible" | "hidden"} AudioVisibilityState */
 /** @typedef {"active" | "inactive" | "released"} AudioLeaseState */
-/** @typedef {"audio_fetch_failed" | "audio_fetch_http_error" | "audio_hash_unavailable" | "audio_hash_mismatch" | "audio_decode_unsupported" | "audio_decode_failed" | "audio_autoplay_blocked" | "audio_context_failed" | "audio_source_missing" | "audio_lease_inactive" | "audio_document_hidden" | "audio_operation_aborted" | "audio_destroyed"} AudioErrorCode */
+/** @typedef {"audio_fetch_failed" | "audio_fetch_http_error" | "audio_hash_unavailable" | "audio_hash_mismatch" | "audio_decode_unsupported" | "audio_decode_failed" | "audio_autoplay_blocked" | "audio_context_failed" | "audio_source_missing" | "audio_lease_inactive" | "audio_document_hidden" | "audio_operation_aborted" | "audio_destroyed" | "audio_pitch_preservation_unavailable"} AudioErrorCode */
 
 /**
  * Bounded global mix values. SFX is reserved for future sources.
@@ -74,10 +78,12 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
 /**
  * @typedef {Object} AudioBufferSourceNodeAdapter
  * @property {AudioBufferAdapter | null} buffer Decoded buffer.
+ * @property {AudioParamAdapter} playbackRate Buffer playback speed.
  * @property {boolean} [loop] Whether a silent scheduling buffer loops for its explicitly bounded duration.
  * @property {(() => void) | null} onended End callback.
  * @property {(destination: unknown) => void} connect Connects to a destination.
- * @property {(when?: number, offset?: number, duration?: number) => void} start Starts buffer playback.
+ * @property {(when?: number, offset?: number, duration?: number) => void | Promise<void>} start Starts playback; native media may await seek/play readiness.
+ * @property {((cause: unknown) => void) | null} [onerror] Native playback failure callback.
  * @property {() => void} stop Stops buffer playback.
  * @property {() => void} disconnect Disconnects the node.
  */
@@ -106,6 +112,7 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
  * @property {() => Promise<void>} close Closes the audio context.
  * @property {(bytes: ArrayBuffer) => Promise<AudioBufferAdapter>} [decodeAudioData] Decodes encoded audio bytes.
  * @property {() => AudioBufferSourceNodeAdapter} [createBufferSource] Creates a one-shot decoded-buffer source.
+ * @property {(media: AudioMediaElementAdapter) => AudioMediaSourceNodeAdapter} [createMediaElementSource] Routes native pitch-preserving audio through Web Audio.
  * @property {(channels: number, length: number, sampleRate: number) => AudioBufferAdapter} [createBuffer] Creates a tiny silent tail buffer.
  * @property {number} [sampleRate] Audio context sample rate for the silent tail.
  * @property {() => AudioGainNodeAdapter} [createGain] Creates a service-owned gain bus.
@@ -142,6 +149,7 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
  * @typedef {Object} AeroWebAudioServiceOptions
  * @property {AudioContextAdapter | undefined} [audioContext] Injected context; the service does not close externally owned contexts.
  * @property {(() => AudioContextAdapter | undefined) | undefined} [audioContextFactory] Optional owned-context factory.
+ * @property {(() => AudioMediaElementAdapter | undefined) | undefined} [mediaElementFactory] Optional native media factory for deterministic tests; defaults to a private Audio element.
  * @property {AudioFetch | null | undefined} [fetch] Injected CORS fetch adapter; null explicitly disables URL loading.
  * @property {AudioHashBytes | null | undefined} [hashBytes] Injected SHA-256 adapter; null explicitly disables verification.
  * @property {AudioVisibilityTarget | undefined} [visibilityTarget] Injected document visibility target.
@@ -157,6 +165,8 @@ import { createPlaybackClock, normalizePosition } from "./playback-clock.js";
  * @property {() => AudioSourceDescriptor | undefined} getSource Reads loaded source metadata without encoded bytes.
  * @property {() => AudioMixSnapshot} getMixSnapshot Reads immutable bounded Music/future-SFX gain values.
  * @property {(mix: AudioMixSnapshot) => AudioMixSnapshot} setMix Applies an exact bounded Music/future-SFX mix without restarting playback.
+ * @property {() => number} getPlaybackRate Reads playback speed (default one).
+ * @property {(rate: number) => number} setPlaybackRate Applies a finite speed from 0.5 through 1.5, preserving song position.
  * @property {(source: AudioSourceDescriptorInput, options?: AudioLoadOptions) => Promise<AudioOperationResult>} load Loads and decodes a source.
  * @property {(seconds: number) => AudioServiceStatus} ensureMinimumDurationSeconds Extends an already-decoded encoded source's clock duration, preserving transport intent and music playback.
  * @property {() => Promise<AudioOperationResult>} play Starts or resumes playback.
@@ -194,6 +204,8 @@ export function createAeroWebAudioService(options = {}) {
   let decodedBuffer;
   /** @type {AudioBufferSourceNodeAdapter | undefined} */
   let playbackNode;
+  /** @type {PitchPreservingSource | undefined} */
+  let pitchSource;
   /** @type {AudioBufferSourceNodeAdapter | undefined} */
   let tailNode;
   /** @type {number | undefined} */
@@ -221,6 +233,7 @@ export function createAeroWebAudioService(options = {}) {
   let loadController;
   /** @type {string | undefined} */
   let ownedObjectUrl;
+  let playbackRate = 1;
   let musicVolume = 0.5;
   let sfxVolume = 0.5;
   /** @type {AudioGainNodeAdapter | undefined} */
@@ -262,6 +275,10 @@ export function createAeroWebAudioService(options = {}) {
     },
     getMixSnapshot,
     setMix,
+    getPlaybackRate() {
+      return playbackRate;
+    },
+    setPlaybackRate,
     load,
     ensureMinimumDurationSeconds,
     play,
@@ -273,7 +290,7 @@ export function createAeroWebAudioService(options = {}) {
     pauseForLease,
     releaseLease,
     getClockSnapshot() {
-      return clock.snapshot(contextTime());
+      return clockSnapshot();
     },
     destroy
   };
@@ -358,12 +375,24 @@ export function createAeroWebAudioService(options = {}) {
     try { descriptor = createAudioSourceDescriptor(input); } catch { clearNextSource(); return null; }
     if (!matchesNextSource(input, descriptor)) { clearNextSource(); return null; }
     slot.consumed = true;
-    return loadInternal(input, loadOptions, slot.buffer);
+    return loadInternal(input, loadOptions, slot.buffer, slot.bytes);
+  }
+
+  /** @returns {PlaybackClockSnapshot} */
+  function clockSnapshot() {
+    const now = contextTime();
+    if (pitchSource && playbackNode === pitchSource && state === "playing") {
+      // Native media owns audible position during decoding/seek/buffering stalls.
+      clock.seek(pitchSource.positionSeconds, now);
+      const snapshot = clock.snapshot(now);
+      return Object.freeze({ ...snapshot, playing: snapshot.playing && pitchSource.advancing && audioContext?.state === "running" });
+    }
+    return clock.snapshot(now);
   }
 
   /** @returns {AudioServiceStatus} */
   function getStatus() {
-    const snapshot = clock.snapshot(contextTime());
+    const snapshot = clockSnapshot();
     return Object.freeze({
       state,
       supported: Boolean(audioContext),
@@ -401,6 +430,45 @@ export function createAeroWebAudioService(options = {}) {
   }
 
   /**
+   * @param {number} rate
+   * @returns {number}
+   */
+  function setPlaybackRate(rate) {
+    const nextRate = validatePlaybackRate(rate);
+    if (destroyed) throw new Error("Audio service is destroyed");
+    if (nextRate === playbackRate) return playbackRate;
+    // Refuse unsupported native speed before touching the clock or transport.
+    if (!pitchSource && source && state !== "loading" && source.kind !== "generated-silence" && nextRate !== 1) {
+      throw createAudioFailure("audio_pitch_preservation_unavailable", "Native pitch-preserving playback is unavailable");
+    }
+    if (pitchSource) pitchSource.playbackRate.value = nextRate;
+    const now = contextTime();
+    const position = clockSnapshot().positionSeconds;
+    try {
+      if (playbackNode && playbackNode !== pitchSource) playbackNode.playbackRate.value = nextRate;
+      clock.setPlaybackRate(nextRate, now);
+      playbackRate = nextRate;
+      if (state === "playing") {
+        if (playbackDurationSeconds !== undefined && position >= playbackDurationSeconds) {
+          stopPlaybackNode();
+          finishNaturalPlayback(playbackDurationSeconds);
+        } else {
+          stopTailNode();
+          startTailNode(position, generation);
+        }
+      }
+    } catch (cause) {
+      // Never leave an advancing clock behind a failed audio update/schedule.
+      clock.pause(now);
+      stopPlaybackNode();
+      const failure = normalizeFailure(cause, false);
+      setTerminalError(failure.code, failure.message);
+      throw cause;
+    }
+    return playbackRate;
+  }
+
+  /**
    * @param {AudioSourceDescriptorInput} sourceInput
    * @param {AudioLoadOptions} [loadOptions]
    * @returns {Promise<AudioOperationResult>}
@@ -416,16 +484,17 @@ export function createAeroWebAudioService(options = {}) {
     const reusable = (state === "ready" || state === "stopped") && nextSource?.consumed && decodedBuffer === nextSource.buffer && matchesNextSource(sourceInput, descriptor)
       ? nextSource.buffer : undefined;
     if (!reusable) clearNextSource();
-    return loadInternal(sourceInput, loadOptions, reusable);
+    return loadInternal(sourceInput, loadOptions, reusable, reusable ? nextSource?.bytes : undefined);
   }
 
   /**
    * @param {AudioSourceDescriptorInput} sourceInput
    * @param {AudioLoadOptions} loadOptions
    * @param {AudioBufferAdapter | undefined} [preparedBuffer]
+   * @param {ArrayBuffer | undefined} [preparedBytes] Verified original bytes owned by the matched private preparation slot.
    * @returns {Promise<AudioOperationResult>}
    */
-  async function loadInternal(sourceInput, loadOptions, preparedBuffer) {
+  async function loadInternal(sourceInput, loadOptions, preparedBuffer, preparedBytes) {
     const previousStatus = getStatus();
     if (!audioContext || destroyed) {
       setTerminalError(destroyed ? "audio_destroyed" : "audio_context_failed", destroyed ? "Audio service is destroyed" : "Web Audio API unavailable in this browser context");
@@ -446,13 +515,15 @@ export function createAeroWebAudioService(options = {}) {
     const linked = createLinkedAbortController(loadOptions.signal);
     loadController = linked.controller;
     stopPlaybackNode();
+    pitchSource?.dispose();
+    pitchSource = undefined;
     revokeOwnedObjectUrl();
     decodedBuffer = undefined;
     minimumDurationSeconds = requestedMinimum;
     playbackDurationSeconds = descriptor.durationSeconds;
     source = descriptor;
     ownedObjectUrl = descriptor.kind === "object-url" && descriptor.ownsObjectUrl ? descriptor.url : undefined;
-    clock = createPlaybackClock({ durationSeconds: descriptor.durationSeconds });
+    clock = createPlaybackClock({ durationSeconds: descriptor.durationSeconds, playbackRate });
     state = "loading";
     error = undefined;
 
@@ -461,17 +532,25 @@ export function createAeroWebAudioService(options = {}) {
         state = "ready";
         return result(previousStatus, false);
       }
-      const nextBuffer = preparedBuffer ?? await decodeEncodedBytes(
-        await resolveEncodedBytes(sourceInput, descriptor, linked.controller.signal), descriptor, linked.controller.signal
-      );
+      const bytes = preparedBytes ?? await resolveEncodedBytes(sourceInput, descriptor, linked.controller.signal);
+      const nextBuffer = preparedBuffer ?? await decodeEncodedBytes(bytes, descriptor, linked.controller.signal);
       if (isGenerationStale(currentGeneration)) {
         return result(previousStatus, true);
       }
       throwIfAborted(linked.controller.signal);
-      decodedBuffer = nextBuffer;
+      pitchSource = createPitchPreservingSource(audioContext, bytes, descriptor.contentType, options.mediaElementFactory ?? createBrowserMediaElement);
+      if (pitchSource) pitchSource.playbackRate.value = playbackRate;
+      else if (playbackRate !== 1) throw createAudioFailure("audio_pitch_preservation_unavailable", "Native pitch-preserving playback is unavailable");
+      // Native media owns its decoder. Do not retain a second full PCM song.
+      decodedBuffer = pitchSource ? { duration: nextBuffer.duration } : nextBuffer;
+      // Keep the prepared identity reusable without retaining its full PCM song
+      // beside the native decoder. Original verified bytes stay in the slot.
+      if (pitchSource && preparedBuffer && nextSource?.buffer === preparedBuffer) {
+        nextSource.buffer = decodedBuffer;
+      }
       source = Object.freeze({ ...descriptor, durationSeconds: normalizeDecodedDuration(nextBuffer.duration, descriptor.durationSeconds) });
       playbackDurationSeconds = Math.max(source.durationSeconds ?? 0, minimumDurationSeconds ?? 0);
-      clock = createPlaybackClock({ durationSeconds: playbackDurationSeconds });
+      clock = createPlaybackClock({ durationSeconds: playbackDurationSeconds, playbackRate });
       state = "ready";
       error = undefined;
       return result(previousStatus, false);
@@ -479,6 +558,8 @@ export function createAeroWebAudioService(options = {}) {
       if (isGenerationStale(currentGeneration)) {
         return result(previousStatus, true);
       }
+      pitchSource?.dispose();
+      pitchSource = undefined;
       const failure = normalizeFailure(cause, linked.controller.signal.aborted);
       setTerminalError(failure.code, failure.message);
       return result(previousStatus, false);
@@ -506,7 +587,7 @@ export function createAeroWebAudioService(options = {}) {
       throw new TypeError("minimumDurationSeconds requires AudioContext buffer creation and playback");
     }
     if (requestedMinimum <= (playbackDurationSeconds ?? 0)) return getStatus();
-    const position = clock.snapshot(contextTime()).positionSeconds;
+    const position = clockSnapshot().positionSeconds;
     if (state === "stopped" && position >= (playbackDurationSeconds ?? 0) && position > 0) {
       throw new Error("Cannot extend a naturally ended audio source; the scoring clock has stopped");
     }
@@ -580,12 +661,16 @@ export function createAeroWebAudioService(options = {}) {
       }
       autoplayState = "allowed";
       error = undefined;
-      let snapshot = clock.snapshot(contextTime());
+      let snapshot = clockSnapshot();
       if (playbackDurationSeconds !== undefined && snapshot.positionSeconds >= playbackDurationSeconds) {
         clock.seek(0, contextTime());
-        snapshot = clock.snapshot(contextTime());
+        snapshot = clockSnapshot();
       }
-      startPlaybackNode(snapshot.positionSeconds, currentGeneration);
+      await startPlaybackNode(snapshot.positionSeconds, currentGeneration);
+      if (isStale(currentGeneration, currentOperation)) {
+        await suspendAfterStaleResume();
+        return result(previousStatus, true);
+      }
       startTailNode(snapshot.positionSeconds, currentGeneration);
       clock.start(contextTime());
       state = "playing";
@@ -641,6 +726,7 @@ export function createAeroWebAudioService(options = {}) {
       return;
     }
     const preserveLoadFailure = state === "error" && !hasPlayableSource();
+    clockSnapshot();
     clock.pause(contextTime());
     stopPlaybackNode();
     if (!preserveLoadFailure) {
@@ -711,16 +797,26 @@ export function createAeroWebAudioService(options = {}) {
     }
     const wasPlaying = state === "playing";
     const safePosition = normalizePosition(positionSeconds, playbackDurationSeconds);
-    ++operationId;
+    const currentOperation = ++operationId;
+    const currentGeneration = generation;
     stopPlaybackNode();
+    clock.pause(contextTime());
     clock.seek(safePosition, contextTime());
+    state = "paused";
+    if (wasPlaying && playbackDurationSeconds !== undefined && safePosition >= playbackDurationSeconds) {
+      finishNaturalPlayback(playbackDurationSeconds);
+      return result(previousStatus, false);
+    }
     if (wasPlaying && audioContext) {
       try {
-        startPlaybackNode(safePosition, generation);
+        await startPlaybackNode(safePosition, currentGeneration);
+        if (isStale(currentGeneration, currentOperation)) return result(previousStatus, true);
         startTailNode(safePosition, generation);
         clock.start(contextTime());
         state = "playing";
       } catch (cause) {
+        if (isStale(currentGeneration, currentOperation)) return result(previousStatus, true);
+        stopPlaybackNode();
         const failure = normalizeFailure(cause, false);
         setTerminalError(failure.code, failure.message);
         return result(previousStatus, false);
@@ -809,6 +905,8 @@ export function createAeroWebAudioService(options = {}) {
     loadController = undefined;
     visibilityTarget?.removeEventListener("visibilitychange", visibilityListener);
     stopPlaybackNode();
+    pitchSource?.dispose();
+    pitchSource = undefined;
     disconnectGainBuses();
     revokeOwnedObjectUrl();
     decodedBuffer = undefined;
@@ -925,39 +1023,62 @@ export function createAeroWebAudioService(options = {}) {
    */
   function startPlaybackNode(offsetSeconds, nodeGeneration) {
     stopPlaybackNode();
-    if (!decodedBuffer || !audioContext?.createBufferSource || (minimumDurationSeconds !== undefined && offsetSeconds >= decodedBuffer.duration)) {
-      return;
-    }
+    if (!decodedBuffer || !audioContext || (!pitchSource && !audioContext.createBufferSource) || offsetSeconds >= decodedBuffer.duration) return;
+    const nodeOperation = operationId;
     let node;
     try {
-      node = audioContext.createBufferSource();
+      node = pitchSource ?? audioContext.createBufferSource?.();
+      if (!node) throw new Error("Audio source unavailable");
     } catch (cause) {
       throw createAudioFailure("audio_context_failed", `Audio source node could not be created${diagnosticSuffix(cause)}`);
     }
     playbackNode = node;
-    node.buffer = decodedBuffer;
+    if (!pitchSource) node.buffer = decodedBuffer;
     node.onended = () => {
-      if (node !== playbackNode || nodeGeneration !== generation || state !== "playing") {
-        return;
-      }
+      if (node !== playbackNode || nodeGeneration !== generation || nodeOperation !== operationId || state !== "playing") return;
       playbackNode = undefined;
       node.onended = null;
       disconnectPlaybackNode(node);
-      if (tailNode) {
-        return;
+      if (node === pitchSource) {
+        // Only begin the silent postlude after real native EOF, not an estimate
+        // made before a possible decoder/buffering stall.
+        clock.seek(decodedBuffer?.duration ?? 0, contextTime());
+        try { startTailNode(decodedBuffer?.duration ?? 0, nodeGeneration); }
+        catch (cause) {
+          clock.pause(contextTime());
+          const failure = normalizeFailure(cause, false);
+          setTerminalError(failure.code, failure.message);
+          return;
+        }
       }
-      finishNaturalPlayback(source?.durationSeconds ?? decodedBuffer?.duration ?? offsetSeconds);
+      if (!tailNode) finishNaturalPlayback(source?.durationSeconds ?? decodedBuffer?.duration ?? offsetSeconds);
+    };
+    if (node === pitchSource) node.onerror = () => {
+      if (node !== playbackNode || nodeGeneration !== generation || nodeOperation !== operationId) return;
+      clockSnapshot();
+      clock.pause(contextTime());
+      stopPlaybackNode();
+      setTerminalError("audio_decode_failed", "Native encoded audio playback failed");
     };
     try {
+      if (!pitchSource && playbackRate !== 1) throw createAudioFailure("audio_pitch_preservation_unavailable", "Native pitch-preserving playback is unavailable");
+      node.playbackRate.value = playbackRate;
       const playbackDestination = musicGainNode ?? audioContext.destination;
-      if (playbackDestination !== undefined) {
-        node.connect(playbackDestination);
-      }
-      node.start(0, offsetSeconds);
+      if (playbackDestination !== undefined) node.connect(playbackDestination);
+      const starting = node.start(0, offsetSeconds);
+      if (starting) return starting.catch((cause) => {
+        if (nodeOperation === operationId && nodeGeneration === generation && node === playbackNode) {
+          playbackNode = undefined;
+          node.onended = null;
+          stopAndDisconnectPlaybackNode(node);
+        }
+        throw cause;
+      });
     } catch (cause) {
       playbackNode = undefined;
       node.onended = null;
       stopAndDisconnectPlaybackNode(node);
+      if (isAudioFailure(cause)) throw cause;
       throw createAudioFailure("audio_context_failed", `Audio source node could not start${diagnosticSuffix(cause)}`);
     }
   }
@@ -970,13 +1091,14 @@ export function createAeroWebAudioService(options = {}) {
    * @param {number} nodeGeneration
    */
   function startTailNode(offsetSeconds, nodeGeneration) {
+    if (pitchSource && playbackNode === pitchSource) return;
     if (!audioContext?.createBuffer || !audioContext.createBufferSource || !decodedBuffer || minimumDurationSeconds === undefined || minimumDurationSeconds <= decodedBuffer.duration || offsetSeconds >= (playbackDurationSeconds ?? 0)) {
       return;
     }
     const sampleRate = audioContext.sampleRate ?? 48000;
     const startTime = contextTime();
-    const tailStart = startTime + Math.max(0, decodedBuffer.duration - offsetSeconds);
-    const tailDuration = (playbackDurationSeconds ?? 0) - Math.max(decodedBuffer.duration, offsetSeconds);
+    const tailStart = startTime + Math.max(0, decodedBuffer.duration - offsetSeconds) / playbackRate;
+    const tailDuration = ((playbackDurationSeconds ?? 0) - Math.max(decodedBuffer.duration, offsetSeconds)) / playbackRate;
     /** @type {AudioBufferSourceNodeAdapter | undefined} */
     let node;
     try {
@@ -996,8 +1118,8 @@ export function createAeroWebAudioService(options = {}) {
         }
         finishNaturalPlayback(playbackDurationSeconds ?? 0);
       };
-      // Starting after decoded EOF, with duration equal to the postlude,
-      // gives an onended event at exactly the declared minimum timeline time.
+      // The silent scheduler stays at rate one; convert song seconds to
+      // context seconds so its end matches the rate-adjusted song deadline.
       // A one-frame buffer cannot sustain that duration on its own: loop only
       // this disconnected silent source, never the actual music source.
       node.loop = true;
