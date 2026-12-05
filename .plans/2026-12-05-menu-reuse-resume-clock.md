@@ -36,6 +36,14 @@ Verification test: existing public audio-service fractional-resume regression pl
 Related files/components: src/playback-clock.js and .testbed/test/audio-service.test.js.
 Remaining uncertainty: coherent assembly browser verification pending.
 
+## Normal source publication and required metadata follow-up
+
+The runtime fix fd6fae3c63bfc07ec56649d6350278aaa9f2303a/tree80ddb2b3dd481c4c6834a2b3a9654e6a72a6771d was pushed to the new review/audio-vr-reuse-resume-clock ref and its exact remote SHA read back. Supplier71 advised using the new ref rather than inferring ownership of the old kpb9 ref. Main, the old ref and original003 worktree remain unchanged. Source Bead58.4 normally closed at16:44:58Z, pushed and read back.
+
+At11:50 ET, normal Root dependency resolution exposed SDK972's optional audio peer requirement ^0.1.0, while the preserved003 package metadata still declares0.0.0. Reopen the same owned source slice to align only the private package version to0.1.0. This is normal peer metadata, not a legacy-peer-deps bypass, SDK patch, public npm release or new runtime behavior. All other source, APIs, source-reuse guards and the exact math fix remain unchanged. Rerun the normal package check and44 tests, commit/push the metadata follow-up on the same new review ref, and hand its exact new revision to Root58.3 before ordinary installation.
+
+Metadata follow-up validation at11:54 ET: normal `npm test` again passes all five checks and44/44 units, zero failures/skips,127.524395ms. `git diff --check` passes. The only new runtime-package difference from fd6 is package.json version0.1.0; src and the regression remain byte-identical. No dependency bypass or further install was used.
+
 ## Actual source results — December5,11:32 ET
 
 The exact production line and public regression from731e2df are ported. The untouched003 reproduction above failed before the fix; the fixed existing suite passes44/44 with no failures or skips in176.057794ms. `npm run testbed:link-self && npm test` also passes all five normal package checks: types, JSDoc, public imports, component boundaries and console policy. The normal documented self-link was required in this fresh worktree; an earlier `npm test` stopped at missing self-import types before any unit execution. No source fix was made for that setup condition.
