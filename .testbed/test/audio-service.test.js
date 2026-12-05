@@ -1167,6 +1167,21 @@ test("timeline helpers convert beats and seconds", () => {
   assert.equal(beatToSeconds(8, 120), 4);
 });
 
+test("playback clock resume preserves the exact held fractional offset", () => {
+  const clock = createPlaybackClock({ durationSeconds: 270.7594375 });
+  const contextTime = 5.621333333333333;
+  clock.seek(123.624, contextTime);
+  const held = clock.snapshot(contextTime).positionSeconds;
+  clock.start(contextTime);
+  assert.equal(clock.snapshot(contextTime).positionSeconds, held, "resume cannot move one floating-point bit backward");
+  clock.pause(contextTime + 0.25);
+  const paused = clock.snapshot(contextTime + 0.25).positionSeconds;
+  clock.start(contextTime + 1);
+  assert.equal(clock.snapshot(contextTime + 1).positionSeconds, paused);
+  assert.ok(clock.snapshot(contextTime + 1 + 1 / 48000).positionSeconds > paused, "real forward context time still advances playback");
+  assert.ok(clock.snapshot(contextTime + 0.5).positionSeconds < paused, "genuine context rollback remains visible, not clamped");
+});
+
 test("playback clock snapshots are immutable and deterministic", () => {
   const clock = createPlaybackClock({ durationSeconds: 10 });
   clock.seek(2, 0);
