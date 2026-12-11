@@ -48,6 +48,7 @@ export {
  * @typedef {import("./audio-source.js").AudioSourceKind} AudioSourceKind
  * @typedef {import("./audio-source.js").AudioHashAlgorithm} AudioHashAlgorithm
  * @typedef {import("./audio-source.js").AudioExpectedHash} AudioExpectedHash
+ * @typedef {import("./audio-source.js").AudioPlaybackTransform} AudioPlaybackTransform
  * @typedef {import("./audio-source.js").AudioSourceDescriptorInput} AudioSourceDescriptorInput
  * @typedef {import("./audio-source.js").AudioSourceDescriptor} AudioSourceDescriptor
  * @typedef {import("./playback-clock.js").PlaybackClockSnapshot} PlaybackClockSnapshot

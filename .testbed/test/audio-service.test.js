@@ -94,6 +94,175 @@ test("source descriptors support URL, object URL, Blob, ArrayBuffer, and generat
   }), /Only object-url sources/u);
 });
 
+test("source-bound live lead/gain retains original decode facts and independent user mix", async () => {
+  const audioContext = createFakeAudioContext();
+  const original = new Uint8Array([1, 2, 3]);
+  const frames = 9146560;
+  audioContext.decodeAudioData = async bytes => {
+    assert.deepEqual(new Uint8Array(bytes), original);
+    return { duration: frames / 44100, length: frames, sampleRate: 44100, numberOfChannels: 2 };
+  };
+  const service = createAeroWebAudioService({ audioContext });
+  const playbackTransform = { leadSeconds: 0.5, gainDb: 3.2 };
+  await service.load({ ...createArrayBufferSource("original-5E"), playbackTransform });
+  playbackTransform.leadSeconds = 9;
+  assert.deepEqual(service.getSource()?.playbackTransform, { leadSeconds: 0.5, gainDb: 3.2 });
+  assert.ok(Object.isFrozen(service.getSource()?.playbackTransform));
+  assert.deepEqual(service.getSource()?.decodedFacts, { sampleRate: 44100, length: frames, numberOfChannels: 2 });
+  assert.equal(service.getSource()?.durationSeconds, frames / 44100);
+  assert.equal(service.getStatus().durationSeconds, frames / 44100 + 0.5);
+  await service.play();
+  const first = audioContext.createdNodes[0];
+  assert.equal(first.startWhen, 0.5);
+  assert.equal(first.offset, 0, "lead delays original audio, never seeks away the beginning");
+  const gain = audioContext.createdGainNodes[2];
+  assert.equal(gain.gain.value, 10 ** (3.2 / 20));
+  assert.equal(first.connections[0], gain);
+  assert.equal(gain.connections[0], audioContext.createdGainNodes[0]);
+  service.setMix({ musicVolume: 0.25, sfxVolume: 0.75 });
+  assert.equal(gain.gain.value, 10 ** (3.2 / 20));
+  assert.equal(audioContext.createdGainNodes[0].gain.value, 0.25);
+  audioContext.advance(0.2);
+  await service.pause();
+  assert.equal(first.stopped, true);
+  assert.equal(gain.disconnected, true);
+  assert.equal(first.onended, null);
+  assert.equal(service.getClockSnapshot().positionSeconds, 0.2);
+  audioContext.advance(5);
+  await service.play();
+  const resumed = audioContext.createdNodes[1];
+  assert.equal(resumed.offset, 0);
+  assert.equal(resumed.startWhen, audioContext.currentTime + 0.3);
+  await service.seek(0.1);
+  assert.equal(resumed.stopped, true);
+  assert.equal(audioContext.createdNodes[2].startWhen, audioContext.currentTime + 0.4);
+  await service.seek(1.5);
+  assert.equal(audioContext.createdNodes[3].offset, 1);
+  assert.deepEqual(original, new Uint8Array([1, 2, 3]));
+  await service.destroy();
+});
+
+test("rate changes preserve chart position and reschedule remaining live lead and tail", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  await service.load({ ...createArrayBufferSource("rate"), playbackTransform: { leadSeconds: 0.5, gainDb: -6 } }, { minimumDurationSeconds: 4 });
+  service.setPlaybackRate(2);
+  await service.play();
+  assert.equal(audioContext.createdNodes[0].startWhen, 0.25);
+  assert.equal(audioContext.createdNodes[0].playbackRate?.value, 2);
+  assert.equal(audioContext.createdNodes[1].startWhen, 1.25);
+  assert.equal(audioContext.createdNodes[1].startDuration, 0.75);
+  audioContext.advance(0.1);
+  assert.equal(service.getClockSnapshot().positionSeconds, 0.2);
+  service.setPlaybackRate(0.5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 0.2);
+  assert.equal(audioContext.createdNodes[2].startWhen, 0.7);
+  assert.equal(audioContext.createdNodes[2].playbackRate?.value, 0.5);
+  assert.equal(audioContext.createdNodes[3].startDuration, 3);
+  audioContext.advance(0.2);
+  assert.ok(Math.abs(service.getClockSnapshot().positionSeconds - 0.3) < 1e-15);
+  await service.pause();
+  const held = service.getClockSnapshot().positionSeconds;
+  service.setPlaybackRate(1.5);
+  audioContext.advance(3);
+  assert.equal(service.getClockSnapshot().positionSeconds, held);
+  await service.seek(3);
+  await service.play();
+  const tail = audioContext.createdNodes.at(-1);
+  assert.equal(tail?.startDuration, 1 / 1.5);
+  tail?.onended?.();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 4);
+  assert.equal(tail?.onended, null, "natural end is consumed once");
+  for (const invalid of [0, -1, Infinity, NaN, 4.01]) assert.throws(() => service.setPlaybackRate(invalid), RangeError);
+  await service.destroy();
+});
+
+test("live lead is cancelled across visibility, leases and replacement with stale ends ignored", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  await service.load({ ...createArrayBufferSource("first"), playbackTransform: { leadSeconds: 0.5, gainDb: 6 } });
+  await service.play();
+  const staleEnd = audioContext.createdNodes[0].onended;
+  audioContext.advance(0.125);
+  await service.setDocumentHidden(true);
+  assert.equal(audioContext.createdNodes[0].stopped, true);
+  assert.equal(service.getClockSnapshot().positionSeconds, 0.125);
+  await service.setDocumentHidden(false);
+  assert.equal(audioContext.createdNodes[1].startWhen, 0.5);
+  await service.pauseForLease();
+  assert.equal(audioContext.createdNodes[1].stopped, true);
+  await service.activateLease();
+  assert.equal(audioContext.createdNodes[2].startWhen, 0.5);
+  await service.load(createArrayBufferSource("second"));
+  assert.equal(audioContext.createdNodes[2].stopped, true);
+  assert.equal(service.getSource()?.playbackTransform, undefined);
+  await service.play();
+  staleEnd?.();
+  assert.equal(service.getStatus().state, "playing");
+  assert.equal(audioContext.createdNodes[3].connections[0], audioContext.createdGainNodes[0]);
+  await service.destroy();
+  assert.ok(audioContext.createdGainNodes.every(node => node.disconnected));
+});
+
+test("live music natural end includes lead exactly once and retires its source gain", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+  const service = createAeroWebAudioService({ audioContext });
+  await service.load({ ...createArrayBufferSource("end"), playbackTransform: { leadSeconds: 0.5, gainDb: 6 } });
+  await service.play();
+  const node = audioContext.createdNodes[0];
+  const ended = node.onended;
+  audioContext.advance(2.5);
+  ended?.();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 2.5);
+  assert.equal(service.getSource()?.durationSeconds, 2);
+  assert.equal(audioContext.createdGainNodes[2].disconnected, true);
+  ended?.();
+  assert.equal(node.disconnectCalls, 1);
+  await service.destroy();
+});
+
+test("seeking to effective EOF stops once with live lead and optional scoring tail", async () => {
+  for (const minimumDurationSeconds of [undefined, 4]) {
+    const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
+    const service = createAeroWebAudioService({ audioContext });
+    await service.load({ ...createArrayBufferSource("eof"), playbackTransform: { leadSeconds: 0.5, gainDb: 6 } }, { minimumDurationSeconds });
+    await service.play();
+    await service.seek(minimumDurationSeconds ?? 2.5);
+    audioContext.advance(10);
+    assert.equal(service.getStatus().state, "stopped");
+    assert.equal(service.getClockSnapshot().playing, false);
+    assert.equal(service.getClockSnapshot().positionSeconds, minimumDurationSeconds ?? 2.5);
+    assert.ok(audioContext.createdNodes.every(node => node.stopped));
+    await service.destroy();
+  }
+});
+
+test("failed live source starts retire independent gain and do not advance chart time", async () => {
+  const audioContext = createFakeAudioContext({ startError: new Error("cannot start") });
+  const service = createAeroWebAudioService({ audioContext });
+  await service.load({ ...createArrayBufferSource("failure"), playbackTransform: { leadSeconds: 0.5, gainDb: 6 } });
+  await service.play();
+  assert.equal(service.getStatus().state, "error");
+  assert.equal(service.getClockSnapshot().playing, false);
+  assert.equal(audioContext.createdGainNodes[2].disconnected, true);
+  await service.destroy();
+});
+
+test("live transform validation rejects invalid units and unavailable gain without replacing source", async () => {
+  const audioContext = createFakeAudioContext({ gainSupport: false });
+  const service = createAeroWebAudioService({ audioContext });
+  await service.load(createArrayBufferSource("old"));
+  await assert.rejects(service.load({ ...createArrayBufferSource("new"), playbackTransform: { leadSeconds: 0.5, gainDb: 3.2 } }), /gain support/u);
+  assert.equal(service.getSource()?.id, "old");
+  for (const transform of [{ leadSeconds: -1, gainDb: 0 }, { leadSeconds: 0, gainDb: 31 }, { leadSeconds: NaN, gainDb: 0 }]) {
+    assert.throws(() => createAudioSourceDescriptor({ ...createArrayBufferSource("invalid"), playbackTransform: transform }), RangeError);
+  }
+  assert.throws(() => createAudioSourceDescriptor({ id: "silence", label: "silence", kind: "generated-silence", playbackTransform: { leadSeconds: 0, gainDb: 0 } }), /encoded/u);
+  await service.destroy();
+});
+
 test("audio facade decodes bytes and preserves clock continuity through play, pause, seek, and stop", async () => {
   const audioContext = createFakeAudioContext({ decodedDurationSeconds: 120 });
   const service = createAeroWebAudioService({ audioContext });
@@ -1076,6 +1245,7 @@ function createFakeAudioContext(options = {}) {
       /** @type {FakeBufferSource} */
       const node = {
         buffer: null,
+        playbackRate: { value: 1 },
         onended: null,
         started: false,
         stopped: false,

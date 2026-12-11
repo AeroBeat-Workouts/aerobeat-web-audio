@@ -15,6 +15,7 @@
  * @property {(contextTimeSeconds: number) => void} pause Freezes the clock at the current position.
  * @property {() => void} stop Stops and rewinds to zero.
  * @property {(positionSeconds: number, contextTimeSeconds: number) => void} seek Sets the current playback position.
+ * @property {(rate: number, contextTimeSeconds: number) => void} setPlaybackRate Sets a positive rate without changing position.
  * @property {(durationSeconds: number) => void} extendDuration Extends the duration without changing playback phase or position.
  * @property {(contextTimeSeconds: number) => PlaybackClockSnapshot} snapshot Reads a clock snapshot.
  */
@@ -37,6 +38,7 @@
 export function createPlaybackClock(options = {}) {
   let durationSeconds = options.durationSeconds;
   let playing = false;
+  let playbackRate = 1;
   let offsetSeconds = 0;
   let startedAtContextTimeSeconds = 0;
 
@@ -59,6 +61,12 @@ export function createPlaybackClock(options = {}) {
     seek(positionSeconds, contextTimeSeconds) {
       offsetSeconds = normalizePosition(positionSeconds, durationSeconds);
       startedAtContextTimeSeconds = normalizeContextTime(contextTimeSeconds);
+    },
+    setPlaybackRate(rate, contextTimeSeconds) {
+      if (!Number.isFinite(rate) || rate <= 0) throw new RangeError("Playback rate must be positive and finite");
+      offsetSeconds = currentPosition(contextTimeSeconds);
+      startedAtContextTimeSeconds = normalizeContextTime(contextTimeSeconds);
+      playbackRate = rate;
     },
     extendDuration(nextDurationSeconds) {
       if (typeof nextDurationSeconds !== "number" || !Number.isFinite(nextDurationSeconds) || nextDurationSeconds < 0) {
@@ -85,7 +93,7 @@ export function createPlaybackClock(options = {}) {
    */
   function currentPosition(contextTimeSeconds) {
     const safeContextTime = normalizeContextTime(contextTimeSeconds);
-    return playing ? offsetSeconds + (safeContextTime - startedAtContextTimeSeconds) : offsetSeconds;
+    return playing ? offsetSeconds + (safeContextTime - startedAtContextTimeSeconds) * playbackRate : offsetSeconds;
   }
 }
 

@@ -38,6 +38,25 @@ URL and object-URL inputs use CORS-mode fetch through an injectable adapter. Blo
 
 A file extension is provenance metadata, not a codec contract. In particular, `.egg` bytes are passed to `decodeAudioData`; unsupported encoding is reported as a decode failure rather than guessed from the extension.
 
+### Original-source live lead and gain
+
+Bind an optional `playbackTransform: { leadSeconds, gainDb }` to any encoded source passed to `load`. Lead is a finite 0–10 seconds of chart time before the original audio begins; it is **not** an audio seek offset. Gain is finite -30–30 **dB**, converted to amplitude with `10 ** (gainDb / 20)` on a separate native source gain node before the user's Music bus. Neither Music/SFX preferences nor encoded bytes, SHA256 expectations or decoded PCM are changed. Gain support is required for nonzero gain; unavailable gain fails before replacing the old source. This live scalar does not reproduce the offline peak limiter and may produce peaks above full scale.
+
+```js
+await audio.load({
+  id: "original-song", kind: "array-buffer", label: "Original song",
+  arrayBuffer: originalBytes.buffer.slice(originalBytes.byteOffset, originalBytes.byteOffset + originalBytes.byteLength),
+  expectedHash: { algorithm: "SHA-256", value: originalSha256 },
+  playbackTransform: { leadSeconds: 0.5, gainDb: 3.2 }
+});
+await audio.play();
+audio.setPlaybackRate(1.25);
+```
+
+The service snapshots/freezes the transform at load. `getSource().durationSeconds` remains actual decoded music duration. `getSource().decodedFacts`, when the decoder provides them, contains its actual `sampleRate`, `numberOfChannels` and frame `length`; no declared container granule or caller duration replaces those facts. Status/clock duration is decoded duration plus lead, or the larger scoring minimum. Native scheduled starts are cancelled and recreated on pause, seek, source replacement and lease/visibility changes, including before lead expires. Seeking uses chart time: before lead it schedules only the remaining delay; after lead it starts at `chartTime - leadSeconds` in the original buffer.
+
+`setPlaybackRate(rate)` accepts finite 0.25–4 and preserves the exact current chart position while rescheduling music and the existing disconnected scoring tail. `getPlaybackRate()` returns it. Both chart time and native source speed use this rate, including the remaining lead; pause and seek positions are always chart seconds. Non-default rates require native source playback-rate support. Rate persists across source loads; stop rewinds without changing it. No wall timer, PCM padding, frame mutation or encoder is used.
+
 ### Clock authority
 
 `getClockSnapshot()` is the public timing authority. It derives position from explicit clock offsets and `AudioContext.currentTime`, freezes before context suspension, and continues from the exact frozen position after visibility or lease resumption. By default its duration is decoded audio duration. For encoded audio only, `load(source, { minimumDurationSeconds })` accepts an optional finite number from 0 through 86400: the effective clock/status duration is the greater of decoded duration and the caller's minimum. `getSource().durationSeconds` remains decoded music duration; no encoded bytes, digest or actual music node are extended. A one-frame, unconnected looped silent source scheduled on the AudioContext keeps the clock playing after music ends, then stops it at the effective duration. Seeking, pausing, visibility and lease transitions recreate or retire that source; without the option playback remains unchanged. The caller must calculate any required scoring clearance—the audio service does not infer chart timing. Contexts unable to create a silent buffer reject the option before replacing a loaded source. After decoding, `ensureMinimumDurationSeconds(seconds)` accepts the same bounded number and synchronously returns the current status. It extends but never shortens the effective duration, without re-decoding, restarting the music node or changing position/playing intent; while playing, only the old silent tail is retired and rescheduled. It also works while ready or paused (including visibility/lease pauses), and after stop/rewind. It rejects an unloaded, generated-silence, failed, destroyed or naturally ended source; an already-ended clock cannot be revived by declaring a longer score deadline. Assembly can call it after selecting each variant and must do so before an earlier natural end. Wall time is not gameplay timing authority.

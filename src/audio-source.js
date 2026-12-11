@@ -10,6 +10,11 @@
  */
 
 /**
+ * Source-bound live edits. Encoded bytes and decoded PCM are never modified.
+ * @typedef {Readonly<{leadSeconds: number, gainDb: number}>} AudioPlaybackTransform
+ */
+
+/**
  * @typedef {Object} AudioSourceDescriptorInput
  * @property {string} id Stable song/audio source ID.
  * @property {AudioSourceKind} kind Encoded-audio storage kind.
@@ -20,6 +25,7 @@
  * @property {ArrayBuffer | undefined} [arrayBuffer] Encoded audio bytes.
  * @property {string | undefined} [contentType] Declared media type for diagnostics only.
  * @property {AudioExpectedHash | undefined} [expectedHash] Optional encoded-byte integrity expectation.
+ * @property {AudioPlaybackTransform | undefined} [playbackTransform] Immutable live lead and dB gain bound to this source.
  * @property {boolean | undefined} [ownsObjectUrl] Whether the service must revoke an object URL after use.
  */
 
@@ -35,6 +41,8 @@
  * @property {string | undefined} url Browser-resolvable URL for URL-backed sources.
  * @property {string | undefined} contentType Declared media type for diagnostics only.
  * @property {AudioExpectedHash | undefined} expectedHash Optional encoded-byte integrity expectation.
+ * @property {AudioPlaybackTransform | undefined} playbackTransform Immutable live lead and dB gain.
+ * @property {Readonly<{sampleRate: number, numberOfChannels: number, length: number}> | undefined} [decodedFacts] Actual browser-decoded buffer facts, when supplied by the decoder.
  * @property {boolean} ownsObjectUrl Whether the service owns object-URL revocation.
  */
 
@@ -76,8 +84,28 @@ export function createAudioSourceDescriptor(input) {
     url: input.url?.trim() || undefined,
     contentType: input.contentType?.trim() || undefined,
     expectedHash,
+    playbackTransform: normalizePlaybackTransform(input.playbackTransform, kind),
     ownsObjectUrl: input.ownsObjectUrl === true
   });
+}
+
+/**
+ * @param {AudioPlaybackTransform | undefined} value
+ * @param {AudioSourceKind} kind
+ * @returns {AudioPlaybackTransform | undefined}
+ */
+function normalizePlaybackTransform(value, kind) {
+  if (value === undefined) return undefined;
+  if (kind === "generated-silence") throw new TypeError("Playback transforms require encoded audio");
+  if (!value || typeof value !== "object" || Reflect.ownKeys(value).length !== 2) throw new TypeError("Playback transform requires leadSeconds and gainDb only");
+  const lead = Object.getOwnPropertyDescriptor(value, "leadSeconds");
+  const gain = Object.getOwnPropertyDescriptor(value, "gainDb");
+  if (!lead || !("value" in lead) || !gain || !("value" in gain)) throw new TypeError("Playback transform must contain own data values");
+  const leadSeconds = lead.value;
+  const gainDb = gain.value;
+  if (typeof leadSeconds !== "number" || !Number.isFinite(leadSeconds) || leadSeconds < 0 || leadSeconds > 10
+    || typeof gainDb !== "number" || !Number.isFinite(gainDb) || gainDb < -30 || gainDb > 30) throw new RangeError("Playback transform lead must be 0–10 seconds and gain -30–30 dB");
+  return Object.freeze({ leadSeconds, gainDb });
 }
 
 /** @type {readonly AudioSourceKind[]} */
