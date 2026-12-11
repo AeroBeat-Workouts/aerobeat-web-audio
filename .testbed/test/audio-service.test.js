@@ -554,6 +554,53 @@ test("native pitch-preserved rate changes reschedule remaining live lead and tai
   await service.destroy();
 });
 
+test("native lead boundary freezes honestly through metadata, seek and play startup without suspending transport", async () => {
+  const { context, media, service } = createNativeAudioFixture();
+  await service.load({ ...createArrayBufferSource("lead-edge"), playbackTransform: { leadSeconds: 1.3, gainDb: 0 } });
+  media.readyState = 0;
+  media.deferSeek = true;
+  media.playDeferred = createDeferredVoid();
+  await service.play();
+  context.advance(1.3);
+  const assertWaiting = () => {
+    const clock = service.getClockSnapshot();
+    assert.equal(clock.positionSeconds, 1.3);
+    assert.equal(clock.playing, false, "startup must not fabricate clock advancement");
+    assert.equal(service.getStatus().state, "playing", "transport intent is not native clock advancement");
+    assert.equal(context.state, "running", "audio does not suspend itself at the handoff");
+  };
+  assertWaiting(); // Native scheduler's ended task has not yet been dispatched.
+  assert.equal(media.playCalls, 0);
+  context.createdNodes.at(-1)?.onended?.();
+  await settleNativeOperations();
+  context.advance(0.2);
+  assertWaiting(); // Waiting for actual metadata, not context-time progression.
+  assert.equal(media.playCalls, 0);
+  media.readyState = 1;
+  media.emit("loadedmetadata");
+  await settleNativeOperations();
+  assert.equal(media.seeking, true);
+  assertWaiting();
+  media.completeSeek();
+  await settleNativeOperations();
+  assert.equal(media.playCalls, 1);
+  assertWaiting();
+  media.playDeferred.resolve();
+  await settleNativeOperations();
+  assert.equal(service.getClockSnapshot().positionSeconds, 1.3);
+  assert.equal(service.getClockSnapshot().playing, true);
+  media.advance(0.25);
+  assert.equal(service.getClockSnapshot().positionSeconds, 1.55);
+  media.emit("waiting");
+  context.advance(5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 1.55, "a real later stall cannot be hidden by the lead clock");
+  assert.equal(service.getClockSnapshot().playing, false);
+  await service.pause();
+  assert.equal(context.state, "suspended", "explicit pause still suspends native resources");
+  assert.equal(media.paused, true);
+  await service.destroy();
+});
+
 test("prepared original source binds transform and retains actual facts through five native siblings", async () => {
   const { context, media, service } = createNativeAudioFixture();
   const originalDecode = context.decodeAudioData;
