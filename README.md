@@ -7,7 +7,7 @@ Per-game Web Audio playback, authoritative clock, and lifecycle service for Aero
 This package owns browser audio resources for one connected game instance:
 
 - encoded audio fetch, byte intake, optional SHA-256 verification, and browser decode;
-- one-shot `AudioBufferSourceNode` recreation across play, pause, and seek;
+- private native media playback of verified original bytes with pitch-preserving speed, plus a 1x decoded-buffer fallback;
 - service-owned Music and reserved future-SFX gain buses with strict bounded mix control;
 - deterministic gameplay-clock snapshots based on `AudioContext.currentTime`;
 - autoplay/suspended-context capability and failure truth;
@@ -38,9 +38,15 @@ URL and object-URL inputs use CORS-mode fetch through an injectable adapter. Blo
 
 A file extension is provenance metadata, not a codec contract. In particular, `.egg` bytes are passed to `decodeAudioData`; unsupported encoding is reported as a decode failure rather than guessed from the extension.
 
-### Original-source live lead and gain
+### Playback speed
 
-Bind an optional `playbackTransform: { leadSeconds, gainDb }` to any encoded source passed to `load`. Lead is a finite 0–10 seconds of chart time before the original audio begins; it is **not** an audio seek offset. Gain is finite -30–30 **dB**, converted to amplitude with `10 ** (gainDb / 20)` on a separate native source gain node before the user's Music bus. Neither Music/SFX preferences nor encoded bytes, SHA256 expectations or decoded PCM are changed. Gain support is required for nonzero gain; unavailable gain fails before replacing the old source. This live scalar does not reproduce the offline peak limiter and may produce peaks above full scale.
+`getPlaybackRate()` defaults to `1`. `setPlaybackRate(rate)` accepts finite numbers from `0.5` through `1.5`, without coercion, preserving position and transport intent. Encoded playback uses a private Blob URL made from the original verified bytes and native media with explicit `preservesPitch = true`, routed through the Music bus. No upload, server processing, re-encoding or DSP dependency is involved. Native media `currentTime` is authoritative, including buffering and seeking stalls. Unsupported non-1x playback refuses with `audio_pitch_preservation_unavailable` before changing playback; decoded-buffer fallback is 1x only. Generated silence uses the same bounded rate-aware clock.
+
+Private prepared-token consumption and ready/stopped exact-byte sibling re-selection retain verified encoded bytes and decoded duration without repeating fetch, verification or decode. Native playback does not retain the prepared PCM song beside its native decoder. Tokens and bytes never enter public source metadata.
+
+### Source-bound live lead and gain
+
+`AudioSourceDescriptorInput` accepts optional immutable `playbackTransform: { leadSeconds, gainDb }`. Lead is finite 0–10 seconds of chart time before original audio begins, **not** an audio seek. Gain is finite -30–30 **dB**, converted with `10 ** (gainDb / 20)` on a separate source gain node before the user's Music bus. User Music/SFX preferences are untouched. Nonzero gain requires native gain support. This scalar does not reproduce offline limiting and can produce peaks above full scale.
 
 ```js
 await audio.load({
@@ -50,16 +56,18 @@ await audio.load({
   playbackTransform: { leadSeconds: 0.5, gainDb: 3.2 }
 });
 await audio.play();
-audio.setPlaybackRate(1.25);
+audio.setPlaybackRate(1.25); // existing pitch-preserving 0.5–1.5 API
 ```
 
-The service snapshots/freezes the transform at load. `getSource().durationSeconds` remains actual decoded music duration. `getSource().decodedFacts`, when the decoder provides them, contains its actual `sampleRate`, `numberOfChannels` and frame `length`; no declared container granule or caller duration replaces those facts. Status/clock duration is decoded duration plus lead, or the larger scoring minimum. Native scheduled starts are cancelled and recreated on pause, seek, source replacement and lease/visibility changes, including before lead expires. Seeking uses chart time: before lead it schedules only the remaining delay; after lead it starts at `chartTime - leadSeconds` in the original buffer.
+The normalized transform is frozen at load and included in `getSource()`. Normal loading and the existing private prepared-source seam use the same descriptor; prepared reuse requires the same exact original bytes, expected hash **and transform**. Package IDs/labels may still differ between difficulties. There is no transform store or new package schema. A caller preparing generated original audio passes the helper's returned transform with that audio source on both preparation and consumption.
 
-`setPlaybackRate(rate)` accepts finite 0.25–4 and preserves the exact current chart position while rescheduling music and the existing disconnected scoring tail. `getPlaybackRate()` returns it. Both chart time and native source speed use this rate, including the remaining lead; pause and seek positions are always chart seconds. Non-default rates require native source playback-rate support. Rate persists across source loads; stop rewinds without changing it. No wall timer, PCM padding, frame mutation or encoder is used.
+`getSource().durationSeconds` stays actual decoded music duration. When the decoder supplies them, `getSource().decodedFacts` holds actual `sampleRate`, `numberOfChannels` and frame `length`, retained even when prepared native playback discards its PCM. No declared container granule or caller duration replaces those facts. Clock/status duration is actual decoded duration plus lead, or the larger scoring minimum. Neither encoded bytes, hash nor decoded frames are padded, scaled or re-encoded.
+
+Decoded-buffer playback uses native scheduled `start(when, offset)`. Pitch-preserving native media uses a disconnected one-frame AudioContext scheduler for its silent lead, then begins the original media at zero. Chart time advances from zero during the lead, freezes at its boundary while native media starts/seeks, then follows actual media time **plus lead**, including real buffering stalls. No wall timer is used. This native-media start is event-dispatched, not a sample-exact media-element start guarantee. Pause, seek, lease/visibility changes, rate changes during the lead and source replacement cancel/recreate owned schedules. Seeking before lead schedules only the remainder; seeking after lead uses `chartTime - leadSeconds` in the original audio. Existing pitch-preserving rate bounds and honest unsupported-rate failures are unchanged.
 
 ### Clock authority
 
-`getClockSnapshot()` is the public timing authority. It derives position from explicit clock offsets and `AudioContext.currentTime`, freezes before context suspension, and continues from the exact frozen position after visibility or lease resumption. By default its duration is decoded audio duration. For encoded audio only, `load(source, { minimumDurationSeconds })` accepts an optional finite number from 0 through 86400: the effective clock/status duration is the greater of decoded duration and the caller's minimum. `getSource().durationSeconds` remains decoded music duration; no encoded bytes, digest or actual music node are extended. A one-frame, unconnected looped silent source scheduled on the AudioContext keeps the clock playing after music ends, then stops it at the effective duration. Seeking, pausing, visibility and lease transitions recreate or retire that source; without the option playback remains unchanged. The caller must calculate any required scoring clearance—the audio service does not infer chart timing. Contexts unable to create a silent buffer reject the option before replacing a loaded source. After decoding, `ensureMinimumDurationSeconds(seconds)` accepts the same bounded number and synchronously returns the current status. It extends but never shortens the effective duration, without re-decoding, restarting the music node or changing position/playing intent; while playing, only the old silent tail is retired and rescheduled. It also works while ready or paused (including visibility/lease pauses), and after stop/rewind. It rejects an unloaded, generated-silence, failed, destroyed or naturally ended source; an already-ended clock cannot be revived by declaring a longer score deadline. Assembly can call it after selecting each variant and must do so before an earlier natural end. Wall time is not gameplay timing authority.
+`getClockSnapshot()` is the public timing authority. For native encoded music it reads actual media time; for decoded-buffer fallback, generated silence and the silent postlude it derives position from explicit offsets and rate-adjusted `AudioContext.currentTime`. It freezes before context suspension and continues from the exact frozen position after visibility or lease resumption. By default its duration is decoded audio duration plus any source lead. For encoded audio only, `load(source, { minimumDurationSeconds })` accepts an optional finite number from 0 through 86400: the effective clock/status duration is the greater of decoded duration plus lead and the caller's minimum. `getSource().durationSeconds` remains decoded music duration; no encoded bytes, digest or actual music node are extended. A one-frame, unconnected looped silent source scheduled on the AudioContext keeps the clock playing after music ends, then stops it at the effective duration. Native playback schedules this postlude only at actual media EOF, never at an estimated deadline that could overtake a stall; its context-time duration follows the selected speed. Seeking, pausing, visibility and lease transitions recreate or retire that source; without the option playback remains unchanged. The caller must calculate any required scoring clearance—the audio service does not infer chart timing. Contexts unable to create a silent buffer reject the option before replacing a loaded source. After decoding, `ensureMinimumDurationSeconds(seconds)` accepts the same bounded number and synchronously returns the current status. It extends but never shortens the effective duration, without re-decoding, restarting the music node or changing position/playing intent; while playing, only the old silent tail is retired and rescheduled. It also works while ready or paused (including visibility/lease pauses), and after stop/rewind. It rejects an unloaded, generated-silence, failed, destroyed or naturally ended source; an already-ended clock cannot be revived by declaring a longer score deadline. Assembly can call it after selecting each variant and must do so before an earlier natural end. Wall time is not gameplay timing authority.
 
 ### Visibility and leases
 
@@ -101,6 +109,8 @@ Do not commit installed `node_modules`, generated testbed links, decoded buffers
 ## Validation
 
 ```bash
+npm install
+npm run testbed:link-self
 npm run check
 npm test
 npm run test:browser

@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resolveObjectURL } from "node:buffer";
 
 import {
   aeroAudioServiceId,
@@ -16,6 +17,369 @@ import {
 
 const SHA_256_A = "a".repeat(64);
 const SHA_256_B = "b".repeat(64);
+
+/**
+ * Test-only view of the private seam; deliberately absent from public types.
+ * @typedef {Object} NextSourcePreparation
+ * @property {(input: import("@aerobeat/web-audio").AudioSourceDescriptorInput, options?: {signal?: AbortSignal}) => Promise<object>} prepare
+ * @property {(token: unknown, input: import("@aerobeat/web-audio").AudioSourceDescriptorInput, options?: import("@aerobeat/web-audio").AudioLoadOptions) => Promise<import("@aerobeat/web-audio").AudioOperationResult | null>} consume
+ * @property {() => void} clear
+ */
+
+/** @param {import("@aerobeat/web-audio").AeroWebAudioService} service @returns {NextSourcePreparation} */
+function nextSourcePreparation(service) {
+  const descriptor = Object.getOwnPropertyDescriptor(service, Symbol.for("aerobeat.web-audio.internal-next-source"));
+  assert.equal(descriptor?.enumerable, false);
+  return descriptor?.value;
+}
+
+test("private preparation leaves playing source, node, clock, lease and status untouched; consume once uses current minimum", async () => {
+  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 30 });
+  const service = createAeroWebAudioService({ audioContext });
+  const preparation = nextSourcePreparation(service);
+  await service.load(createArrayBufferSource("current"));
+  await service.play();
+  audioContext.advance(4);
+  const before = service.getStatus();
+  const source = service.getSource();
+  const clock = service.getClockSnapshot();
+  const node = audioContext.createdNodes[0];
+  const next = createArrayBufferSource("next");
+  const token = await preparation.prepare(next);
+  assert.deepEqual(service.getStatus(), before);
+  assert.deepEqual(service.getSource(), source);
+  assert.deepEqual(service.getClockSnapshot(), clock);
+  assert.equal(audioContext.createdNodes.length, 1);
+  assert.equal(node?.stopped, false);
+  assert.deepEqual(Object.keys(token), []);
+  const abortedAttempt = new AbortController();
+  abortedAttempt.abort();
+  assert.equal(await preparation.consume(token, next, { signal: abortedAttempt.signal }), null);
+  assert.deepEqual(service.getStatus(), before, "premature consume while playing leaves all transport status unchanged");
+  assert.deepEqual(service.getSource(), source);
+  assert.deepEqual(service.getClockSnapshot(), clock);
+  assert.equal(audioContext.createdNodes.length, 1);
+  assert.equal(node?.stopped, false);
+  assert.equal(node?.disconnected, false);
+  await service.pause();
+  const pausedStatus = service.getStatus();
+  const pausedClock = service.getClockSnapshot();
+  assert.equal(await preparation.consume(token, next), null);
+  assert.deepEqual(service.getStatus(), pausedStatus, "paused consume cannot replace transport or consume preparation");
+  assert.deepEqual(service.getClockSnapshot(), pausedClock);
+  assert.deepEqual(service.getSource(), source);
+  assert.equal(audioContext.createdNodes.length, 1);
+  await service.stop();
+  const consumed = await preparation.consume(token, next, { minimumDurationSeconds: 45 });
+  assert.equal(consumed?.status.state, "ready");
+  assert.equal(consumed?.previousStatus.state, "stopped");
+  assert.equal(consumed?.status.generation, before.generation + 1);
+  assert.equal(service.getSource()?.durationSeconds, 30);
+  assert.equal(service.getClockSnapshot().durationSeconds, 45);
+  assert.equal(service.getClockSnapshot().positionSeconds, 0);
+  assert.equal(audioContext.decodeCalls, 2, "only current load plus private preparation decode");
+  assert.equal(await preparation.consume(token, next), null);
+  await service.play();
+  assert.equal(audioContext.createdNodes.length, 3, "ordinary music plus silent minimum-duration tail");
+  await service.destroy();
+});
+
+test("consumed preparation retains exactly its buffer for ready/stopped sibling relabel, never running swaps or unrelated loads", async () => {
+  const audioContext = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext });
+  const preparation = nextSourcePreparation(service);
+  const first = createArrayBufferSource("package-a");
+  const token = await preparation.prepare(first);
+  await preparation.consume(token, first);
+  assert.equal(service.getStatus().state, "ready");
+  await service.load(createArrayBufferSource("ready-sibling"), { minimumDurationSeconds: 20 });
+  assert.equal(service.getSource()?.id, "ready-sibling");
+  assert.equal(service.getStatus().durationSeconds, 30);
+  assert.equal(audioContext.decodeCalls, 1, "late adaptive sibling before first playback reuses preparation without an explicit stop");
+  assert.equal(audioContext.createdNodes.length, 0);
+  await service.play();
+  const buffer = audioContext.createdNodes[0]?.buffer;
+  await service.stop();
+  const sibling = createArrayBufferSource("package-b");
+  await service.load(sibling, { minimumDurationSeconds: 51 });
+  assert.equal(service.getSource()?.id, "package-b");
+  assert.equal(service.getStatus().durationSeconds, 51);
+  assert.equal(audioContext.decodeCalls, 1);
+  await service.play();
+  assert.equal(audioContext.createdNodes[1]?.buffer, buffer);
+  await service.load(createArrayBufferSource("running-reselection"));
+  assert.equal(audioContext.decodeCalls, 2, "running swap is always an ordinary load");
+  await service.stop();
+  await service.load(sibling);
+  assert.equal(audioContext.decodeCalls, 3, "ordinary load retired the slot");
+  await service.destroy();
+});
+
+test("paused sibling reload remains ordinary and retires prepared-buffer reuse", async () => {
+  const context = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext: context });
+  const preparation = nextSourcePreparation(service);
+  const input = createArrayBufferSource("first");
+  const token = await preparation.prepare(input);
+  await preparation.consume(token, input);
+  await service.play();
+  const firstBuffer = context.createdNodes[0]?.buffer;
+  await service.pause();
+  await service.load(createArrayBufferSource("paused-sibling"));
+  assert.equal(context.decodeCalls, 2);
+  await service.play();
+  assert.notEqual(context.createdNodes[1]?.buffer, firstBuffer);
+  await service.stop();
+  await service.load(input);
+  assert.equal(context.decodeCalls, 3, "paused reload retired the consumed slot");
+  await service.destroy();
+});
+
+test("preparation hashes and decodes owned final encoded bytes, never a caller buffer", async () => {
+  const context = createFakeAudioContext();
+  const decoded = { duration: 17 };
+  /** @type {number[][]} */
+  const decodeInputs = [];
+  context.decodeAudioData = async bytes => { decodeInputs.push([...new Uint8Array(bytes)]); return decoded; };
+  const service = createAeroWebAudioService({ audioContext: context });
+  const preparation = nextSourcePreparation(service);
+  const input = { ...createArrayBufferSource("final"), expectedHash: { algorithm: /** @type {const} */ ("SHA-256"), value: "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81" } };
+  const token = await preparation.prepare(input);
+  assert.deepEqual(decodeInputs, [[1, 2, 3]]);
+  if (input.arrayBuffer) new Uint8Array(input.arrayBuffer)[0] = 9;
+  assert.equal(await preparation.consume(token, input), null, "mutating original bytes cannot change the owned verified identity");
+  const failed = await service.load(input);
+  assert.equal(failed.status.errorCode, "audio_hash_mismatch");
+  assert.equal(decodeInputs.length, 1);
+  await service.destroy();
+});
+
+test("private matching binds normalized expected hash AND exact bytes, not IDs or hash labels alone", async () => {
+  const audioContext = createFakeAudioContext();
+  let hashCalls = 0;
+  const service = createAeroWebAudioService({ audioContext, hashBytes: async () => { hashCalls += 1; return SHA_256_A; } });
+  const preparation = nextSourcePreparation(service);
+  const first = { ...createArrayBufferSource("a"), expectedHash: { algorithm: /** @type {const} */ ("SHA-256"), value: SHA_256_A.toUpperCase() } };
+  const token = await preparation.prepare(first);
+  const sibling = { ...createArrayBufferSource("b"), expectedHash: { algorithm: /** @type {const} */ ("SHA-256"), value: SHA_256_A } };
+  assert.equal((await preparation.consume(token, sibling))?.status.state, "ready");
+  assert.equal(hashCalls, 1);
+  await service.stop();
+  await service.load({ ...sibling, arrayBuffer: new Uint8Array([1, 2, 4]).buffer });
+  assert.equal(audioContext.decodeCalls, 2, "same hash label with different bytes cannot reuse buffer");
+  const nextToken = await preparation.prepare(first);
+  assert.equal(await preparation.consume(nextToken, { ...sibling, expectedHash: { algorithm: "SHA-256", value: SHA_256_B } }), null);
+  const mismatch = await service.load({ ...sibling, expectedHash: { algorithm: "SHA-256", value: SHA_256_B } });
+  assert.equal(mismatch.status.errorCode, "audio_hash_mismatch");
+  await service.destroy();
+});
+
+test("stale, foreign, cleared, aborted and mismatched tokens return null and ordinary load remains available", async () => {
+  const audioContext = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext });
+  const preparation = nextSourcePreparation(service);
+  const input = createArrayBufferSource("next");
+  const old = await preparation.prepare(input);
+  const current = await preparation.prepare(input);
+  assert.equal(await preparation.consume(old, input), null);
+  assert.equal(await preparation.consume({}, input), null);
+  assert.equal((await preparation.consume(current, input))?.status.state, "ready", "foreign token cannot steal current slot");
+  const cleared = await preparation.prepare(input);
+  preparation.clear();
+  assert.equal(await preparation.consume(cleared, input), null);
+  const controller = new AbortController();
+  const aborted = await preparation.prepare(input, { signal: controller.signal });
+  controller.abort();
+  assert.equal(await preparation.consume(aborted, input), null);
+  await assert.rejects(preparation.prepare(input, { signal: controller.signal }), { audioCode: "audio_operation_aborted" });
+  const abortedConsume = await preparation.prepare(input);
+  assert.equal(await preparation.consume(abortedConsume, input, { signal: controller.signal }), null);
+  assert.equal(await preparation.consume(abortedConsume, input), null, "aborted consumption invalidates its preparation");
+  const mismatch = await preparation.prepare(input);
+  assert.equal(await preparation.consume(mismatch, { ...input, arrayBuffer: new Uint8Array([4]).buffer }), null);
+  assert.equal((await service.load(input)).status.state, "ready");
+  const invalidated = await preparation.prepare(input);
+  await service.load(createArrayBufferSource("ordinary"));
+  assert.equal(await preparation.consume(invalidated, input), null);
+  await service.destroy();
+});
+
+test("hash/decode preparation failures and abort/destroy during decode never change active playback", async () => {
+  const audioContext = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext, hashBytes: async () => SHA_256_A });
+  await service.load(createArrayBufferSource("current"));
+  await service.play();
+  const before = service.getStatus();
+  const preparation = nextSourcePreparation(service);
+  await assert.rejects(preparation.prepare({ ...createArrayBufferSource("bad"), expectedHash: { algorithm: "SHA-256", value: SHA_256_B } }), { audioCode: "audio_hash_mismatch" });
+  assert.deepEqual(service.getStatus(), before);
+  assert.equal(audioContext.decodeCalls, 1, "failed hash never decodes");
+  const decode = audioContext.decodeAudioData;
+  audioContext.decodeAudioData = async () => { throw new Error("unsupported codec"); };
+  await assert.rejects(preparation.prepare(createArrayBufferSource("bad-codec")), { audioCode: "audio_decode_failed" });
+  assert.deepEqual(service.getStatus(), before);
+  audioContext.decodeAudioData = decode;
+  await service.destroy();
+  const deferred = createDeferredDecode();
+  const context = createFakeAudioContext({ decodeDeferred: deferred });
+  const pendingService = createAeroWebAudioService({ audioContext: context });
+  const pendingPreparation = nextSourcePreparation(pendingService);
+  const pending = pendingPreparation.prepare(createArrayBufferSource("pending"));
+  const rejected = assert.rejects(pending, { audioCode: "audio_operation_aborted" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.decodeCalls, 1, "destroy while the real service awaits decode");
+  await pendingService.destroy();
+  deferred.resolve({ duration: 30 });
+  await rejected;
+  assert.equal(pendingService.getStatus().state, "destroyed");
+  assert.equal(await pendingPreparation.consume({}, createArrayBufferSource("pending")), null);
+  await assert.rejects(pendingPreparation.prepare(createArrayBufferSource("pending")));
+});
+
+test("abort or replacement while preparation decode is pending retires only the old slot", async () => {
+  for (const action of ["abort", "replace", "ordinary-load"]) {
+    const context = createFakeAudioContext();
+    const service = createAeroWebAudioService({ audioContext: context });
+    const preparation = nextSourcePreparation(service);
+    await service.load(createArrayBufferSource("current"));
+    await service.play();
+    const before = service.getStatus();
+    const decode = context.decodeAudioData;
+    const deferred = createDeferredDecode();
+    context.decodeAudioData = async () => deferred.promise;
+    const controller = new AbortController();
+    const pending = preparation.prepare(createArrayBufferSource("old"), { signal: controller.signal });
+    const rejected = assert.rejects(pending, { audioCode: "audio_operation_aborted" });
+    await new Promise(resolve => setImmediate(resolve));
+    context.decodeAudioData = decode;
+    let replacement;
+    if (action === "abort") controller.abort();
+    else if (action === "replace") replacement = await preparation.prepare(createArrayBufferSource("replacement"));
+    else await service.load(createArrayBufferSource("ordinary"));
+    deferred.resolve({ duration: 99 });
+    await rejected;
+    if (action !== "ordinary-load") assert.deepEqual(service.getStatus(), before);
+    if (replacement) {
+      await service.stop();
+      assert.equal((await preparation.consume(replacement, createArrayBufferSource("replacement")))?.status.durationSeconds, 30, "old completion cannot clear or replace the newer buffer");
+    }
+    await service.destroy();
+  }
+});
+
+for (const changeSpeed of [false, true]) {
+  test(`native prepared-token consume and ready/stopped encoded sibling reuse retain original bytes and media authority (${changeSpeed ? "speed changes" : "default 1x"})`, async () => {
+    let hashCalls = 0;
+    const { context, media, mediaNodes, service } = createNativeAudioFixture({ decodedDurationSeconds: 30 }, {
+      hashBytes: async bytes => {
+        hashCalls += 1;
+        assert.deepEqual([...new Uint8Array(bytes)], [1, 2, 3]);
+        return SHA_256_A;
+      }
+    });
+    const preparation = nextSourcePreparation(service);
+    const first = { ...createArrayBufferSource("prepared-native"), expectedHash: { algorithm: /** @type {const} */ ("SHA-256"), value: SHA_256_A.toUpperCase() } };
+    const token = await preparation.prepare(first);
+    assert.equal(context.decodeCalls, 1);
+    assert.equal(hashCalls, 1);
+    assert.equal(media.src, "", "preparing cannot replace the active native source");
+    assert.equal((await preparation.consume(token, first))?.status.state, "ready");
+    assert.equal(await preparation.consume(token, first), null, "token remains single-use with native capability");
+    assert.equal(context.decodeCalls, 1, "native consume uses the prepared decode");
+    assert.equal(hashCalls, 1, "native consume uses the prepared verification");
+    assert.equal(service.getPlaybackRate(), 1);
+    assert.equal(media.preservesPitch, true);
+    const originalUrl = media.src;
+    const originalBlob = resolveObjectURL(originalUrl);
+    assert.ok(originalBlob, "native source owns an actual encoded Blob URL");
+    assert.deepEqual([...new Uint8Array(await originalBlob.arrayBuffer())], [1, 2, 3]);
+    if (first.arrayBuffer) new Uint8Array(first.arrayBuffer).fill(9);
+    assert.deepEqual([...new Uint8Array(await originalBlob.arrayBuffer())], [1, 2, 3], "caller mutation cannot alter native original-byte playback");
+
+    if (changeSpeed) service.setPlaybackRate(0.5);
+    const readySibling = { ...createArrayBufferSource("ready-native-sibling"), expectedHash: { algorithm: /** @type {const} */ ("SHA-256"), value: SHA_256_A } };
+    assert.equal((await service.load(readySibling, { minimumDurationSeconds: 40 })).status.state, "ready");
+    assert.equal(service.getSource()?.id, "ready-native-sibling");
+    assert.equal(service.getSource()?.durationSeconds, 30);
+    assert.equal(service.getClockSnapshot().durationSeconds, 40);
+    assert.equal(context.decodeCalls, 1, "ready native sibling must reuse the prepared decode identity");
+    assert.equal(hashCalls, 1);
+    assert.equal(context.createdNodes.length, 0, "native-capable reuse must not fall back to PCM BufferSource");
+    await service.play();
+    assert.equal(media.playbackRate, changeSpeed ? 0.5 : 1);
+    assert.equal(mediaNodes.at(-1)?.connections.at(-1), context.createdGainNodes[0], "ready sibling native playback routes through Music");
+    media.advance(4);
+    const held = changeSpeed ? 2 : 4;
+    context.advance(20);
+    assert.equal(service.getClockSnapshot().positionSeconds, held, "only native media currentTime advances music");
+    media.emit("waiting");
+    context.advance(20);
+    assert.equal(service.getClockSnapshot().positionSeconds, held);
+    assert.equal(service.getClockSnapshot().playing, false);
+    media.emit("playing");
+    if (changeSpeed) service.setPlaybackRate(1.5);
+    assert.equal(service.getClockSnapshot().positionSeconds, held, "speed change cannot jump native position");
+    media.advance(2);
+    assert.equal(service.getClockSnapshot().positionSeconds, held + (changeSpeed ? 3 : 2));
+    await service.stop();
+    assert.equal(service.getClockSnapshot().positionSeconds, 0);
+    const stoppedSibling = { ...readySibling, id: "stopped-native-sibling", arrayBuffer: new Uint8Array([1, 2, 3]).buffer };
+    assert.equal((await service.load(stoppedSibling, { minimumDurationSeconds: 51 })).status.state, "ready");
+    assert.equal(service.getSource()?.id, "stopped-native-sibling");
+    assert.equal(service.getClockSnapshot().durationSeconds, 51);
+    assert.equal(context.decodeCalls, 1, "stopped sibling must also reuse the consumed preparation");
+    assert.equal(hashCalls, 1, "neither sibling rehashes unchanged verified bytes");
+    const siblingBlob = resolveObjectURL(media.src);
+    assert.ok(siblingBlob);
+    assert.deepEqual([...new Uint8Array(await siblingBlob.arrayBuffer())], [1, 2, 3], "sibling native playback retains encoded bytes, not generated PCM");
+    await service.play();
+    assert.equal(media.playbackRate, changeSpeed ? 1.5 : 1);
+    media.advance(2);
+    context.advance(100);
+    assert.equal(service.getClockSnapshot().positionSeconds, changeSpeed ? 3 : 2);
+    assert.equal(service.getStatus().state, "playing", "context-time estimates cannot end native music or start its tail");
+    assert.equal(context.createdNodes.length, 0);
+    assert.ok(mediaNodes.length > 0);
+    assert.equal(mediaNodes.at(-1)?.connections.at(-1), context.createdGainNodes[0], "stopped sibling native playback routes through Music");
+    // A consumed source replaced while ready is never played or connected.
+    assert.equal(mediaNodes.length, 3, "consume and each sibling own a native source");
+    assert.deepEqual(mediaNodes[0]?.connections, [], "ready-only original never connected");
+    assert.equal(mediaNodes[0]?.disconnected, true, "ready-only original retired on reselection");
+    assert.ok(mediaNodes.slice(1).every(node => node.connections.length > 0), "both played siblings must connect");
+    assert.ok(mediaNodes.every(node => node.connections.every(destination => destination === context.createdGainNodes[0])), "every native connection routes only through Music");
+    assert.equal(context.createdGainNodes.length, 2);
+    const lastUrl = media.src;
+    await service.destroy();
+    assert.equal(resolveObjectURL(lastUrl), undefined);
+    assert.equal(resolveObjectURL(originalUrl), undefined);
+    assert.equal(media.listenerCount(), 0);
+    assert.ok(mediaNodes.every(node => node.disconnected));
+  });
+}
+
+test("playback rate clock preserves position across rate, pause, seek and stop transitions", () => {
+  const clock = createPlaybackClock({ durationSeconds: 20, playbackRate: 0.5 });
+  clock.start(10);
+  assert.equal(clock.snapshot(14).positionSeconds, 2);
+  clock.setPlaybackRate(1.5, 14);
+  assert.equal(clock.snapshot(14).positionSeconds, 2);
+  assert.equal(clock.snapshot(16).positionSeconds, 5);
+  clock.pause(16);
+  clock.setPlaybackRate(1, 20);
+  assert.equal(clock.snapshot(30).positionSeconds, 5);
+  clock.seek(8, 30);
+  clock.start(30);
+  assert.equal(clock.snapshot(32).positionSeconds, 10);
+  const before = clock.snapshot(32);
+  for (const rate of [NaN, Infinity, "1", null]) {
+    assert.throws(() => clock.setPlaybackRate(/** @type {number} */ (rate), 32), TypeError);
+  }
+  for (const rate of [0, 0.49, 1.51]) assert.throws(() => clock.setPlaybackRate(rate, 32), RangeError);
+  assert.deepEqual(clock.snapshot(32), before);
+  clock.stop();
+  assert.equal(clock.snapshot(40).positionSeconds, 0);
+  assert.equal(clock.snapshot(40).playing, false);
+});
 
 test("audio facade reports unsupported without a browser AudioContext", () => {
   const service = createAeroWebAudioService();
@@ -142,39 +506,123 @@ test("source-bound live lead/gain retains original decode facts and independent 
   await service.destroy();
 });
 
-test("rate changes preserve chart position and reschedule remaining live lead and tail", async () => {
-  const audioContext = createFakeAudioContext({ decodedDurationSeconds: 2 });
-  const service = createAeroWebAudioService({ audioContext });
+test("native pitch-preserved rate changes reschedule remaining live lead and tail", async () => {
+  const { context, media, mediaNodes, service } = createNativeAudioFixture({ decodedDurationSeconds: 2 });
   await service.load({ ...createArrayBufferSource("rate"), playbackTransform: { leadSeconds: 0.5, gainDb: -6 } }, { minimumDurationSeconds: 4 });
-  service.setPlaybackRate(2);
+  service.setPlaybackRate(1.5);
   await service.play();
-  assert.equal(audioContext.createdNodes[0].startWhen, 0.25);
-  assert.equal(audioContext.createdNodes[0].playbackRate?.value, 2);
-  assert.equal(audioContext.createdNodes[1].startWhen, 1.25);
-  assert.equal(audioContext.createdNodes[1].startDuration, 0.75);
-  audioContext.advance(0.1);
-  assert.equal(service.getClockSnapshot().positionSeconds, 0.2);
+  const first = context.createdNodes[0];
+  assert.equal(first.startDuration, 0.5 / 1.5);
+  assert.equal(first.connections.length, 0, "lead scheduler is inaudible");
+  assert.equal(media.playCalls, 0, "original audio does not begin early");
+  context.advance(0.1);
+  assert.ok(Math.abs(service.getClockSnapshot().positionSeconds - 0.15) < 1e-15);
   service.setPlaybackRate(0.5);
-  assert.equal(service.getClockSnapshot().positionSeconds, 0.2);
-  assert.equal(audioContext.createdNodes[2].startWhen, 0.7);
-  assert.equal(audioContext.createdNodes[2].playbackRate?.value, 0.5);
-  assert.equal(audioContext.createdNodes[3].startDuration, 3);
-  audioContext.advance(0.2);
-  assert.ok(Math.abs(service.getClockSnapshot().positionSeconds - 0.3) < 1e-15);
+  assert.equal(first.stopped, true);
+  const next = context.createdNodes[1];
+  assert.ok(Math.abs((next.startDuration ?? 0) - 0.7) < 1e-15);
+  context.advance(0.2);
+  assert.ok(Math.abs(service.getClockSnapshot().positionSeconds - 0.25) < 1e-15);
   await service.pause();
+  assert.equal(next.stopped, true);
   const held = service.getClockSnapshot().positionSeconds;
   service.setPlaybackRate(1.5);
-  audioContext.advance(3);
+  context.advance(3);
   assert.equal(service.getClockSnapshot().positionSeconds, held);
-  await service.seek(3);
   await service.play();
-  const tail = audioContext.createdNodes.at(-1);
-  assert.equal(tail?.startDuration, 1 / 1.5);
+  const remaining = context.createdNodes[2];
+  assert.equal(remaining.startDuration, (0.5 - held) / 1.5);
+  context.advance((0.5 - held) / 1.5);
+  remaining.onended?.();
+  await settleNativeOperations();
+  assert.equal(media.playCalls, 1);
+  assert.equal(media.currentTime, 0);
+  assert.equal(media.preservesPitch, true);
+  assert.equal(media.playbackRate, 1.5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 0.5);
+  assert.equal(mediaNodes[0].connections.at(-1), context.createdGainNodes.at(-1));
+  media.advance(0.5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 1.25);
+  media.finish(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2.5);
+  const tail = context.createdNodes.at(-1);
+  assert.equal(tail?.startDuration, 1);
   tail?.onended?.();
   assert.equal(service.getStatus().state, "stopped");
   assert.equal(service.getClockSnapshot().positionSeconds, 4);
   assert.equal(tail?.onended, null, "natural end is consumed once");
-  for (const invalid of [0, -1, Infinity, NaN, 4.01]) assert.throws(() => service.setPlaybackRate(invalid), RangeError);
+  await service.destroy();
+});
+
+test("prepared original source binds transform and retains actual facts through five native siblings", async () => {
+  const { context, media, service } = createNativeAudioFixture();
+  const originalDecode = context.decodeAudioData;
+  context.decodeAudioData = async bytes => {
+    await originalDecode?.(bytes);
+    return { duration: 9146560 / 44100, sampleRate: 44100, numberOfChannels: 2, length: 9146560 };
+  };
+  const preparation = nextSourcePreparation(service);
+  const source = { ...createArrayBufferSource("Easy"), playbackTransform: { leadSeconds: 0.5, gainDb: 3.2 } };
+  const token = await preparation.prepare(source);
+  assert.equal(context.decodeCalls, 1);
+  assert.equal((await preparation.consume(token, source))?.status.state, "ready");
+  for (const id of ["Normal", "Hard", "Expert", "ExpertPlus"]) {
+    await service.load({ ...source, id });
+    assert.equal(service.getSource()?.id, id);
+    assert.deepEqual(service.getSource()?.playbackTransform, source.playbackTransform);
+    assert.deepEqual(service.getSource()?.decodedFacts, { sampleRate: 44100, numberOfChannels: 2, length: 9146560 });
+    assert.equal(service.getSource()?.durationSeconds, 9146560 / 44100);
+  }
+  assert.equal(context.decodeCalls, 1, "prepared siblings retain actual decoded facts without retaining PCM or decoding again");
+  await service.play();
+  assert.equal(media.playCalls, 0);
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 0.5);
+  await service.stop();
+  const next = await preparation.prepare(source);
+  assert.equal(await preparation.consume(next, { ...source, playbackTransform: { leadSeconds: 0.6, gainDb: 3.2 } }), null);
+  const another = await preparation.prepare(source);
+  assert.equal(await preparation.consume(another, { ...source, playbackTransform: { leadSeconds: 0.5, gainDb: 0 } }), null);
+  await service.destroy();
+});
+
+test("native lead seek, delayed start failure and cancellation cannot leak old audible intent", async () => {
+  const { context, media, service } = createNativeAudioFixture({ decodedDurationSeconds: 2 });
+  await service.load({ ...createArrayBufferSource("native-lead"), playbackTransform: { leadSeconds: 0.5, gainDb: 6 } });
+  await service.play();
+  const staleCountdown = context.createdNodes[0].onended;
+  context.advance(0.2);
+  await service.seek(1.5);
+  assert.equal(media.currentTime, 1);
+  assert.equal(service.getClockSnapshot().positionSeconds, 1.5);
+  staleCountdown?.();
+  await settleNativeOperations();
+  assert.equal(media.playCalls, 1);
+  await service.seek(0.1);
+  const current = context.createdNodes.at(-1);
+  assert.equal(current?.startDuration, 0.4);
+  assert.equal(media.paused, true);
+  context.advance(0.4);
+  media.playDeferred = createDeferredVoid();
+  current?.onended?.();
+  await settleNativeOperations();
+  assert.equal(service.getClockSnapshot().positionSeconds, 0.5, "old media seek position cannot replace pending lead boundary");
+  assert.equal(service.getClockSnapshot().playing, false);
+  await service.pause();
+  media.playDeferred.resolve();
+  await settleNativeOperations();
+  assert.equal(media.paused, true);
+  assert.equal(service.getStatus().state, "paused");
+  media.playDeferred = undefined;
+  await service.seek(0);
+  media.play = async () => { throw new DOMException("gesture required", "NotAllowedError"); };
+  await service.play();
+  context.advance(0.5);
+  context.createdNodes.at(-1)?.onended?.();
+  await settleNativeOperations();
+  assert.equal(service.getStatus().state, "error");
+  assert.equal(service.getStatus().errorCode, "audio_autoplay_blocked");
+  assert.equal(service.getClockSnapshot().playing, false);
+  assert.ok(context.createdGainNodes.slice(2).every(node => node.disconnected));
   await service.destroy();
 });
 
@@ -291,6 +739,378 @@ test("audio facade decodes bytes and preserves clock continuity through play, pa
   await service.stop();
   assert.equal(service.getStatus().positionSeconds, 0);
   assert.equal(service.getStatus().state, "stopped");
+});
+
+test("playback rate validates without coercion or state changes and rejects destroyed updates", async () => {
+  const { context, media, service } = createNativeAudioFixture();
+  assert.equal(service.getPlaybackRate(), 1);
+  await service.load(createArrayBufferSource("rate-validation"));
+  await service.play();
+  assert.equal(media.playbackRate, 1, "default native audio speed is unchanged");
+  context.advance(2);
+  const before = service.getClockSnapshot();
+  for (const rate of [NaN, Infinity, -Infinity, "1", null, undefined, {}, true]) {
+    assert.throws(() => service.setPlaybackRate(/** @type {number} */ (rate)), TypeError);
+  }
+  for (const rate of [0.49, 1.51, 0, -1]) {
+    assert.throws(() => service.setPlaybackRate(rate), RangeError);
+  }
+  assert.equal(service.getPlaybackRate(), 1);
+  assert.deepEqual(service.getClockSnapshot(), before);
+  assert.equal(context.createdNodes.length, 0, "native music never uses a pitch-shifting BufferSource");
+  assert.equal(service.setPlaybackRate(0.5), 0.5);
+  assert.equal(service.setPlaybackRate(1.5), 1.5);
+  await service.destroy();
+  assert.throws(() => service.setPlaybackRate(1), /destroyed/u);
+  assert.equal(service.getPlaybackRate(), 1.5);
+});
+
+test("native music explicitly preserves pitch, routes through Music, and changes rate without restart", async () => {
+  const { context, media, mediaNodes, service } = createNativeAudioFixture({ decodedDurationSeconds: 60 });
+  service.setPlaybackRate(0.5);
+  await service.load(createArrayBufferSource("rate-song"));
+  assert.equal(media.preservesPitch, true, "do not rely on the browser default");
+  assert.match(media.src, /^blob:/u);
+  await service.play();
+  assert.equal(media.playbackRate, 0.5);
+  assert.equal(mediaNodes[0]?.connections[0], context.createdGainNodes[0]);
+  media.advance(4);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2);
+  service.setPlaybackRate(1.5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2);
+  assert.equal(media.playbackRate, 1.5);
+  assert.equal(media.playCalls, 1, "rate changes do not restart native music");
+  media.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  assert.equal(context.createdNodes.length, 0);
+  await service.destroy();
+  assert.equal(media.src, "");
+  assert.equal(media.listenerCount(), 0);
+  assert.equal(mediaNodes[0]?.disconnected, true);
+});
+
+test("native currentTime remains authoritative during buffering and seeking stalls", async () => {
+  const { context, media, service } = createNativeAudioFixture();
+  await service.load(createArrayBufferSource("native-stall"));
+  service.setPlaybackRate(1.5);
+  await service.play();
+  media.advance(2);
+  context.advance(20);
+  assert.equal(service.getClockSnapshot().positionSeconds, 3, "AudioContext advancement is not native media advancement");
+  media.emit("waiting");
+  context.advance(20);
+  assert.equal(service.getClockSnapshot().positionSeconds, 3);
+  assert.equal(service.getClockSnapshot().playing, false);
+  media.seeking = true;
+  media.emit("seeking");
+  context.advance(20);
+  assert.equal(service.getClockSnapshot().positionSeconds, 3);
+  media.seeking = false;
+  media.emit("playing");
+  media.advance(1);
+  assert.equal(service.getClockSnapshot().positionSeconds, 4.5);
+  assert.equal(service.getClockSnapshot().playing, true);
+  await service.destroy();
+});
+
+test("native pause, seek, hidden and lease transitions preserve position, rate and resume intent", async () => {
+  const { context, media, service } = createNativeAudioFixture({ decodedDurationSeconds: 60 });
+  await service.load(createArrayBufferSource("native-controls"));
+  service.setPlaybackRate(0.5);
+  await service.play();
+  media.advance(4);
+  await service.pause();
+  assert.equal(media.paused, true);
+  context.advance(20);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2);
+  await service.play();
+  assert.equal(media.currentTime, 2);
+  await service.seek(20);
+  assert.equal(media.currentTime, 20);
+  assert.equal(media.playbackRate, 0.5);
+  media.advance(2);
+  await service.setDocumentHidden(true);
+  assert.equal(media.paused, true);
+  service.setPlaybackRate(1.5);
+  context.advance(20);
+  assert.equal(service.getClockSnapshot().positionSeconds, 21);
+  await service.setDocumentHidden(false);
+  assert.equal(media.paused, false);
+  media.advance(2);
+  await service.pauseForLease();
+  assert.equal(media.paused, true);
+  assert.equal(service.getClockSnapshot().positionSeconds, 24);
+  await service.activateLease();
+  media.advance(2);
+  await service.releaseLease();
+  await service.activateLease();
+  assert.equal(media.paused, true, "release clears automatic resume intent");
+  assert.equal(service.getClockSnapshot().positionSeconds, 27);
+  await service.stop();
+  assert.equal(service.getClockSnapshot().positionSeconds, 0);
+  assert.equal(service.getPlaybackRate(), 1.5);
+  await service.load(createArrayBufferSource("replacement-rate-song"));
+  await service.play();
+  assert.equal(media.playbackRate, 1.5, "rate belongs to service, not song");
+  await service.destroy();
+});
+
+test("native EOF alone begins the rate-adjusted silent tail; changes and extension retire stale ends", async () => {
+  const { context, media, service } = createNativeAudioFixture({ decodedDurationSeconds: 2 });
+  service.setPlaybackRate(0.5);
+  await service.load(createArrayBufferSource("rate-tail"), { minimumDurationSeconds: 4 });
+  await service.play();
+  media.advance(2);
+  media.emit("waiting");
+  context.advance(20);
+  assert.equal(service.getClockSnapshot().positionSeconds, 1);
+  assert.equal(context.createdNodes.length, 0, "estimated music deadline cannot schedule a tail before native EOF");
+  service.setPlaybackRate(1.5);
+  assert.equal(context.createdNodes.length, 0);
+  media.emit("playing");
+  media.finish(2);
+  assert.equal(service.getStatus().state, "playing");
+  assert.equal(service.getClockSnapshot().positionSeconds, 2);
+  const firstTail = context.createdNodes[0];
+  const staleEnd = firstTail?.onended;
+  assert.equal(firstTail?.startWhen, 20);
+  assert.equal(firstTail?.startDuration, 2 / 1.5);
+  assert.deepEqual(firstTail?.connections, [], "silent tail is never audible");
+  assert.equal(firstTail?.loop, true);
+  service.setPlaybackRate(0.5);
+  assert.equal(firstTail?.stopped, true);
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 4);
+  staleEnd?.();
+  assert.equal(service.getStatus().state, "playing");
+  await service.seek(3);
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 2);
+  service.ensureMinimumDurationSeconds(5);
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 4);
+  await service.pause();
+  await service.play();
+  assert.equal(context.createdNodes.at(-1)?.startDuration, 4);
+  context.advance(4);
+  context.createdNodes.at(-1)?.onended?.();
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  assert.equal(service.getStatus().state, "stopped");
+  service.setPlaybackRate(1.5);
+  assert.equal(service.getClockSnapshot().playing, false, "rate changes never revive an ended source");
+  await service.destroy();
+});
+
+test("changing rate at the native postlude deadline cannot leave playback advancing", async () => {
+  const { context, media, service } = createNativeAudioFixture({ decodedDurationSeconds: 2 });
+  await service.load(createArrayBufferSource("rate-at-deadline"), { minimumDurationSeconds: 4 });
+  service.setPlaybackRate(0.5);
+  await service.play();
+  context.advance(4);
+  media.finish(2);
+  const pendingEnd = context.createdNodes[0]?.onended;
+  context.advance(4);
+  service.setPlaybackRate(1.5);
+  pendingEnd?.();
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 4);
+  assert.equal(service.getClockSnapshot().playing, false);
+  await service.destroy();
+});
+
+test("rate changes during pending decode and resume use the latest speed without cancelling intent", async () => {
+  const decodeDeferred = createDeferredDecode();
+  const resumeDeferred = createDeferredVoid();
+  const { media, service } = createNativeAudioFixture({ decodeDeferred, resumeDeferred });
+  const loading = service.load(createArrayBufferSource("pending-rate"));
+  service.setPlaybackRate(0.5);
+  decodeDeferred.resolve({ duration: 10 });
+  assert.equal((await loading).stale, false);
+  const playing = service.play();
+  service.setPlaybackRate(1.5);
+  resumeDeferred.resolve();
+  assert.equal((await playing).stale, false);
+  assert.equal(media.playbackRate, 1.5);
+  assert.equal(media.preservesPitch, true);
+  media.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 3);
+  await service.destroy();
+});
+
+test("BufferSource fallback stays at 1x and refuses unsupported pitch-preserving speed honestly", async () => {
+  const context = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext: context });
+  await service.load(createArrayBufferSource("fallback-rate"));
+  await service.play();
+  context.advance(2);
+  const before = service.getClockSnapshot();
+  assert.throws(() => service.setPlaybackRate(0.5), { audioCode: "audio_pitch_preservation_unavailable" });
+  assert.equal(service.getPlaybackRate(), 1);
+  assert.equal(context.createdNodes[0]?.playbackRate.value, 1);
+  assert.deepEqual(service.getClockSnapshot(), before);
+  await service.destroy();
+
+  const pending = createAeroWebAudioService({ audioContext: createFakeAudioContext() });
+  pending.setPlaybackRate(1.5);
+  const loaded = await pending.load(createArrayBufferSource("unsupported-preset-rate"));
+  assert.equal(loaded.status.errorCode, "audio_pitch_preservation_unavailable");
+  assert.equal((await pending.play()).status.state, "error");
+  assert.equal(pending.getClockSnapshot().playing, false);
+  await pending.destroy();
+});
+
+test("native media lacking preservesPitch refuses non-1x without mutating playback", async () => {
+  const { media, service } = createNativeAudioFixture();
+  delete media.preservesPitch;
+  await service.load(createArrayBufferSource("no-native-pitch"));
+  await service.play();
+  assert.throws(() => service.setPlaybackRate(1.5), { audioCode: "audio_pitch_preservation_unavailable" });
+  assert.equal(service.getPlaybackRate(), 1);
+  assert.equal(media.playbackRate, 1);
+  await service.destroy();
+});
+
+test("native metadata and seek readiness gate play and cancellation removes pending listeners", async () => {
+  for (const phase of ["metadata", "seek"]) {
+    const { media, service } = createNativeAudioFixture();
+    if (phase === "metadata") media.readyState = 0;
+    else media.deferSeek = true;
+    await service.load(createArrayBufferSource(`native-pending-${phase}`));
+    const pendingPlay = service.play();
+    await settleNativeOperations();
+    assert.equal(media.playCalls, 0, `${phase} must settle before native play`);
+    assert.equal(service.getClockSnapshot().playing, false);
+    await service.pause();
+    assert.equal((await pendingPlay).stale, true);
+    media.readyState = 1;
+    media.emit("loadedmetadata");
+    media.completeSeek();
+    await settleNativeOperations();
+    assert.equal(media.playCalls, 0, "late readiness cannot revive cancelled intent");
+    assert.equal(media.paused, true);
+    assert.equal(service.getStatus().state, "paused");
+    await service.destroy();
+    assert.equal(media.listenerCount(), 0);
+  }
+});
+
+test("native play waits for metadata and the requested seek before starting audible playback", async () => {
+  const { context, media, service } = createNativeAudioFixture();
+  media.readyState = 0;
+  media.deferSeek = true;
+  await service.load(createArrayBufferSource("native-ready-seek"));
+  await service.seek(7);
+  const playing = service.play();
+  await settleNativeOperations();
+  assert.equal(media.playCalls, 0);
+  context.advance(5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 7);
+  assert.equal(service.getClockSnapshot().playing, false);
+  media.readyState = 1;
+  media.emit("loadedmetadata");
+  await settleNativeOperations();
+  assert.equal(media.currentTime, 7);
+  assert.equal(media.seeking, true);
+  assert.equal(media.playCalls, 0, "metadata alone cannot finish an async seek");
+  media.completeSeek();
+  assert.equal((await playing).stale, false);
+  assert.equal(media.playCalls, 1);
+  assert.equal(service.getClockSnapshot().positionSeconds, 7);
+  assert.equal(service.getClockSnapshot().playing, true);
+  await service.destroy();
+});
+
+test("native EOF without a scoring tail stops at song duration and cannot be revived by stale ended events", async () => {
+  const { context, media, service } = createNativeAudioFixture({ decodedDurationSeconds: 3 });
+  await service.load(createArrayBufferSource("native-no-tail"));
+  service.setPlaybackRate(1.5);
+  await service.play();
+  context.advance(20);
+  assert.equal(service.getStatus().state, "playing", "context-time estimate is not native EOF");
+  assert.equal(service.getClockSnapshot().positionSeconds, 0);
+  media.finish(3);
+  assert.equal(service.getStatus().state, "stopped");
+  assert.equal(service.getClockSnapshot().positionSeconds, 3);
+  assert.equal(service.getClockSnapshot().playing, false);
+  assert.equal(context.createdNodes.length, 0);
+  media.emit("ended");
+  service.setPlaybackRate(0.5);
+  assert.equal(service.getClockSnapshot().positionSeconds, 3);
+  assert.equal(service.getClockSnapshot().playing, false);
+  await service.destroy();
+});
+
+test("async native seek waits for seeked and a newer pause cancels its completion", async () => {
+  const { context, media, service } = createNativeAudioFixture();
+  await service.load(createArrayBufferSource("async-native-seek"));
+  await service.play();
+  media.deferSeek = true;
+  const seeking = service.seek(8);
+  await settleNativeOperations();
+  assert.equal(media.seeking, true);
+  assert.equal(media.playCalls, 1);
+  context.advance(10);
+  assert.equal(service.getClockSnapshot().positionSeconds, 8);
+  assert.equal(service.getClockSnapshot().playing, false);
+  media.completeSeek();
+  assert.equal((await seeking).stale, false);
+  assert.equal(media.playCalls, 2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 8);
+  const cancelledSeek = service.seek(12);
+  await settleNativeOperations();
+  await service.pause();
+  assert.equal((await cancelledSeek).stale, true);
+  media.completeSeek();
+  await settleNativeOperations();
+  assert.equal(media.playCalls, 2);
+  assert.equal(media.paused, true);
+  await service.destroy();
+});
+
+test("late native play completion cannot override pause, hidden, lease, replacement or destroy", async () => {
+  for (const transition of ["pause", "hidden", "lease", "replacement", "destroy"]) {
+    const { context, media, service } = createNativeAudioFixture();
+    const deferred = createDeferredVoid();
+    media.playDeferred = deferred;
+    await service.load(createArrayBufferSource(`native-late-${transition}`));
+    const playing = service.play();
+    await settleNativeOperations();
+    assert.equal(media.playCalls, 1);
+    assert.equal(service.getClockSnapshot().playing, false, "pending native play cannot advance gameplay");
+    if (transition === "pause") await service.pause();
+    else if (transition === "hidden") await service.setDocumentHidden(true);
+    else if (transition === "lease") await service.releaseLease();
+    else if (transition === "replacement") await service.load({ id: "new-silence", kind: "generated-silence", label: "Replacement", durationSeconds: 4 });
+    else await service.destroy();
+    deferred.resolve();
+    assert.equal((await playing).stale, true, transition);
+    assert.equal(media.paused, true, transition);
+    context.advance(20);
+    assert.equal(service.getClockSnapshot().playing, false, transition);
+    assert.equal(service.getClockSnapshot().positionSeconds, 0, transition);
+    if (transition === "replacement") assert.equal(service.getStatus().sourceId, "new-silence");
+    await service.destroy();
+    assert.equal(media.listenerCount(), 0);
+  }
+});
+
+test("generated silence uses the same bounded rate-aware song clock without requiring audio nodes", async () => {
+  const context = createFakeAudioContext();
+  const service = createAeroWebAudioService({ audioContext: context });
+  await service.load({ id: "rate-silence", kind: "generated-silence", label: "Silence", durationSeconds: 10 });
+  service.setPlaybackRate(0.5);
+  await service.play();
+  context.advance(4);
+  assert.equal(service.getClockSnapshot().positionSeconds, 2);
+  service.setPlaybackRate(1.5);
+  context.advance(2);
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  await service.pause();
+  service.setPlaybackRate(1);
+  context.advance(10);
+  assert.equal(service.getClockSnapshot().positionSeconds, 5);
+  await service.seek(8);
+  await service.play();
+  context.advance(4);
+  assert.equal(service.getClockSnapshot().positionSeconds, 10, "existing generated clock duration clamp remains intact");
+  assert.equal(context.createdNodes.length, 0);
 });
 
 test("Music and reserved SFX buses apply immediately and route every recreated source without clock jumps", async () => {
@@ -1309,6 +2129,110 @@ function createFakeAudioContext(options = {}) {
   };
   if (options.gainSupport === false) delete context.createGain;
   return context;
+}
+
+/**
+ * @typedef {import("@aerobeat/web-audio").AudioMediaElementAdapter & {
+ *   playCalls: number,
+ *   deferSeek: boolean,
+ *   playDeferred: ReturnType<typeof createDeferredVoid> | undefined,
+ *   advance: (seconds: number) => void,
+ *   emit: (event: string) => void,
+ *   completeSeek: () => void,
+ *   finish: (duration: number) => void,
+ *   listenerCount: () => number
+ * }} FakeMediaElement
+ */
+
+/** @returns {FakeMediaElement} */
+function createFakeMediaElement() {
+  let position = 0;
+  /** @type {Map<string, Set<() => void>>} */
+  const listeners = new Map();
+  /** @type {FakeMediaElement} */
+  const media = {
+    src: "",
+    preload: "",
+    playbackRate: 1,
+    preservesPitch: false,
+    paused: true,
+    ended: false,
+    seeking: false,
+    readyState: 1,
+    error: null,
+    playCalls: 0,
+    deferSeek: false,
+    playDeferred: undefined,
+    get currentTime() { return position; },
+    set currentTime(value) {
+      position = value;
+      media.ended = false;
+      if (media.deferSeek) {
+        media.seeking = true;
+        media.emit("seeking");
+      }
+    },
+    async play() {
+      media.playCalls += 1;
+      if (media.playDeferred) await media.playDeferred.promise;
+      media.paused = false;
+      media.emit("playing");
+    },
+    pause() { media.paused = true; },
+    load() {},
+    removeAttribute(name) { if (name === "src") media.src = ""; },
+    addEventListener(name, listener) {
+      let group = listeners.get(name);
+      if (!group) { group = new Set(); listeners.set(name, group); }
+      group.add(listener);
+    },
+    removeEventListener(name, listener) { listeners.get(name)?.delete(listener); },
+    emit(name) { for (const listener of [...(listeners.get(name) ?? [])]) listener(); },
+    advance(seconds) {
+      // Deliberately independent of fake AudioContext time. Tests control stalls.
+      if (!media.paused && !media.seeking && !media.ended) position += seconds * media.playbackRate;
+    },
+    completeSeek() { media.seeking = false; media.emit("seeked"); },
+    finish(duration) {
+      position = duration;
+      media.ended = true;
+      media.paused = true;
+      media.emit("ended");
+    },
+    listenerCount() { return [...listeners.values()].reduce((count, group) => count + group.size, 0); }
+  };
+  return media;
+}
+
+/**
+ * @param {Parameters<typeof createFakeAudioContext>[0]} [options]
+ * @param {import("@aerobeat/web-audio").AeroWebAudioServiceOptions} [serviceOptions]
+ */
+function createNativeAudioFixture(options = {}, serviceOptions = {}) {
+  const context = createFakeAudioContext(options);
+  const media = createFakeMediaElement();
+  /** @type {(import("@aerobeat/web-audio").AudioMediaSourceNodeAdapter & { connections: unknown[], disconnected: boolean })[]} */
+  const mediaNodes = [];
+  context.createMediaElementSource = actualMedia => {
+    assert.equal(actualMedia, media);
+    const node = {
+      /** @type {unknown[]} */
+      connections: [],
+      disconnected: false,
+      /** @param {unknown} destination */
+      connect(destination) { node.connections.push(destination); node.disconnected = false; },
+      disconnect() { node.disconnected = true; }
+    };
+    mediaNodes.push(node);
+    return node;
+  };
+  const service = createAeroWebAudioService({ ...serviceOptions, audioContext: context, mediaElementFactory: () => media });
+  return { context, media, mediaNodes, service };
+}
+
+/** Drain pending promise work without advancing either playback clock. */
+async function settleNativeOperations() {
+  await new Promise(resolve => setImmediate(resolve));
 }
 
 /**

@@ -15,8 +15,8 @@
  * @property {(contextTimeSeconds: number) => void} pause Freezes the clock at the current position.
  * @property {() => void} stop Stops and rewinds to zero.
  * @property {(positionSeconds: number, contextTimeSeconds: number) => void} seek Sets the current playback position.
- * @property {(rate: number, contextTimeSeconds: number) => void} setPlaybackRate Sets a positive rate without changing position.
  * @property {(durationSeconds: number) => void} extendDuration Extends the duration without changing playback phase or position.
+ * @property {(rate: number, contextTimeSeconds: number) => void} setPlaybackRate Changes progression rate without changing position.
  * @property {(contextTimeSeconds: number) => PlaybackClockSnapshot} snapshot Reads a clock snapshot.
  */
 
@@ -32,13 +32,13 @@
 /**
  * Creates a deterministic playback clock.
  *
- * @param {{ durationSeconds?: number }} [options]
+ * @param {{ durationSeconds?: number, playbackRate?: number }} [options]
  * @returns {PlaybackClock}
  */
 export function createPlaybackClock(options = {}) {
   let durationSeconds = options.durationSeconds;
+  let playbackRate = validatePlaybackRate(options.playbackRate ?? 1);
   let playing = false;
-  let playbackRate = 1;
   let offsetSeconds = 0;
   let startedAtContextTimeSeconds = 0;
 
@@ -62,17 +62,17 @@ export function createPlaybackClock(options = {}) {
       offsetSeconds = normalizePosition(positionSeconds, durationSeconds);
       startedAtContextTimeSeconds = normalizeContextTime(contextTimeSeconds);
     },
-    setPlaybackRate(rate, contextTimeSeconds) {
-      if (!Number.isFinite(rate) || rate <= 0) throw new RangeError("Playback rate must be positive and finite");
-      offsetSeconds = currentPosition(contextTimeSeconds);
-      startedAtContextTimeSeconds = normalizeContextTime(contextTimeSeconds);
-      playbackRate = rate;
-    },
     extendDuration(nextDurationSeconds) {
       if (typeof nextDurationSeconds !== "number" || !Number.isFinite(nextDurationSeconds) || nextDurationSeconds < 0) {
         throw new TypeError("Playback clock duration must be a nonnegative finite number");
       }
       durationSeconds = Math.max(durationSeconds ?? 0, nextDurationSeconds);
+    },
+    setPlaybackRate(rate, contextTimeSeconds) {
+      const nextRate = validatePlaybackRate(rate);
+      offsetSeconds = normalizePosition(currentPosition(contextTimeSeconds), durationSeconds);
+      startedAtContextTimeSeconds = normalizeContextTime(contextTimeSeconds);
+      playbackRate = nextRate;
     },
     snapshot(contextTimeSeconds) {
       const safeContextTime = normalizeContextTime(contextTimeSeconds);
@@ -95,6 +95,20 @@ export function createPlaybackClock(options = {}) {
     const safeContextTime = normalizeContextTime(contextTimeSeconds);
     return playing ? offsetSeconds + (safeContextTime - startedAtContextTimeSeconds) * playbackRate : offsetSeconds;
   }
+}
+
+/**
+ * @param {number} rate
+ * @returns {number}
+ */
+export function validatePlaybackRate(rate) {
+  if (typeof rate !== "number" || !Number.isFinite(rate)) {
+    throw new TypeError("Playback rate must be a finite number");
+  }
+  if (rate < 0.5 || rate > 1.5) {
+    throw new RangeError("Playback rate must be within 0.5–1.5");
+  }
+  return rate;
 }
 
 /**

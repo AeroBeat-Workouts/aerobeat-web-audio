@@ -39,6 +39,8 @@ export {
  * @typedef {import("./audio-service.js").AudioParamAdapter} AudioParamAdapter
  * @typedef {import("./audio-service.js").AudioGainNodeAdapter} AudioGainNodeAdapter
  * @typedef {import("./audio-service.js").AudioContextAdapter} AudioContextAdapter
+ * @typedef {import("./audio-service.js").AudioMediaElementAdapter} AudioMediaElementAdapter
+ * @typedef {import("./audio-service.js").AudioMediaSourceNodeAdapter} AudioMediaSourceNodeAdapter
  * @typedef {import("./audio-service.js").AudioVisibilityTarget} AudioVisibilityTarget
  * @typedef {import("./audio-service.js").AudioFetch} AudioFetch
  * @typedef {import("./audio-service.js").AudioHashBytes} AudioHashBytes
