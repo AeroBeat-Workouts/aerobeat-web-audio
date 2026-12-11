@@ -1,6 +1,14 @@
 # Native lead handoff diagnosis
 
-Status: diagnosis complete; consumer coordination required before product edits.
+Status: minimal status-only producer/Root correction approved and implemented; source validation passing, actual playback pending.
+
+## Current correction (approved after diagnosis)
+
+Parent approved public `getStatus().nativeStartupPending` and an extension of Root's existing `awaitingAudioStart` barrier. No Gameplay clock shape or validator change is necessary. The flag is true only when lifecycle is playing, context is running, the clock is not advancing and the owned lead countdown has exhausted or its metadata/seek/play handoff remains pending. Existing source-operation ownership clears it on pause/cancel/replacement/error; start settlement ends it. Later buffering is not startup. Root skips judgement/history advancement only under that exact status; scene rendering, input, pause checks and audio synchronization remain live. Original audio bytes/decoded facts/rates/prepared reuse and mix are untouched.
+
+Audio tests pass73/73 plus type/JSDoc/import/component/console-policy checks. Root actual display-method regression and webcam pause batch pass17/17; Root JSDoc/import/component/source-console-policy checks, syntax and whitespace checks pass. Browser console execution is explicitly skipped by its existing unauthorized-runner guard. An adjacent authored-XR calibration test fails at line376 expecting changed wrist bounds; no audio assertion fails, and Parent was informed for the calibration owner. Actual browser/hardware playback remains Parent-owned and unverified.
+
+Fresh diagnosis-only review c38bb240 returned GO. Fresh runtime-fix reviewer b8db3ba0 is pending; no serial review gate added. This current section supersedes historical recommendations below.
 Owner: audio lane a6f7a0b1-3ccf-455d-b9d9-f500a15383fe. Parent: session-4672642e-3b18-4eaa-b364-1df9269fb221. Bead: aerobeat-web-assembly-eff17 (integration ledger; audio has no initialized database).
 Umbrella plan: ../aerobeat-web-assembly-menu-integration/.plans/2026-12-11-shared-screens-release-candidate.md.
 Source baseline: audio 042439028074c27e1fe9ad88dd4e55e10e20c26a, clean main. Consumer worktree has foreign dirty work and remains read-only.

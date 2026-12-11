@@ -567,6 +567,8 @@ test("native lead boundary freezes honestly through metadata, seek and play star
     assert.equal(clock.positionSeconds, 1.3);
     assert.equal(clock.playing, false, "startup must not fabricate clock advancement");
     assert.equal(service.getStatus().state, "playing", "transport intent is not native clock advancement");
+    assert.equal(service.getStatus().nativeStartupPending, true, "public status identifies only the owned lead handoff");
+    assert.deepEqual(Object.keys(clock).sort(), ["contextTimeSeconds", "durationSeconds", "playing", "positionSeconds", "progress"], "legacy clock shape is unchanged");
     assert.equal(context.state, "running", "audio does not suspend itself at the handoff");
   };
   assertWaiting(); // Native scheduler's ended task has not yet been dispatched.
@@ -589,16 +591,44 @@ test("native lead boundary freezes honestly through metadata, seek and play star
   await settleNativeOperations();
   assert.equal(service.getClockSnapshot().positionSeconds, 1.3);
   assert.equal(service.getClockSnapshot().playing, true);
+  assert.equal(service.getStatus().nativeStartupPending, false);
   media.advance(0.25);
   assert.equal(service.getClockSnapshot().positionSeconds, 1.55);
   media.emit("waiting");
   context.advance(5);
   assert.equal(service.getClockSnapshot().positionSeconds, 1.55, "a real later stall cannot be hidden by the lead clock");
   assert.equal(service.getClockSnapshot().playing, false);
+  assert.equal(service.getStatus().nativeStartupPending, false, "a later native stall is not startup");
   await service.pause();
   assert.equal(context.state, "suspended", "explicit pause still suspends native resources");
   assert.equal(media.paused, true);
   await service.destroy();
+});
+
+test("native startup status retires on pause, hidden, lease, replacement, error and destroy", async () => {
+  for (const action of ["pause", "hidden", "lease", "replacement", "error", "destroy"]) {
+    const { context, media, service } = createNativeAudioFixture();
+    await service.load({ ...createArrayBufferSource(action), playbackTransform: { leadSeconds: 1.3, gainDb: 0 } });
+    media.playDeferred = createDeferredVoid();
+    await service.play();
+    context.advance(0.5);
+    assert.equal(service.getStatus().nativeStartupPending, false, "advancing silent lead is not pending native startup");
+    context.advance(0.8);
+    context.createdNodes.at(-1)?.onended?.();
+    await settleNativeOperations();
+    assert.equal(service.getStatus().nativeStartupPending, true);
+    if (action === "pause") await service.pause();
+    if (action === "hidden") await service.setDocumentHidden(true);
+    if (action === "lease") await service.releaseLease();
+    if (action === "replacement") await service.load(createArrayBufferSource("replacement"));
+    if (action === "error") { media.error = new Error("native failure"); media.emit("error"); }
+    if (action === "destroy") await service.destroy();
+    assert.equal(service.getStatus().nativeStartupPending, false, action);
+    media.playDeferred.resolve();
+    await settleNativeOperations();
+    assert.equal(service.getStatus().nativeStartupPending, false, `${action}: stale completion cannot restore startup`);
+    await service.destroy();
+  }
 });
 
 test("prepared original source binds transform and retains actual facts through five native siblings", async () => {
@@ -668,6 +698,7 @@ test("native lead seek, delayed start failure and cancellation cannot leak old a
   await settleNativeOperations();
   assert.equal(service.getStatus().state, "error");
   assert.equal(service.getStatus().errorCode, "audio_autoplay_blocked");
+  assert.equal(service.getStatus().nativeStartupPending, false, "autoplay rejection cannot leave the startup barrier active");
   assert.equal(service.getClockSnapshot().playing, false);
   assert.ok(context.createdGainNodes.slice(2).every(node => node.disconnected));
   await service.destroy();

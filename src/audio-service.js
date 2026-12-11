@@ -42,6 +42,7 @@ import { createPlaybackClock, normalizePosition, validatePlaybackRate } from "./
  * @property {number} positionSeconds Current playback position.
  * @property {number | undefined} durationSeconds Loaded source duration, when known.
  * @property {string} contextState Current browser audio-context state.
+ * @property {boolean} nativeStartupPending Whether a completed silent lead is awaiting its native metadata/seek/play handoff; not a later media stall.
  * @property {AudioAutoplayState} autoplayState Current autoplay/resume capability truth.
  * @property {AudioVisibilityState} visibilityState Current document visibility truth.
  * @property {AudioLeaseState} leaseState Current assembly-controlled lease state.
@@ -421,6 +422,11 @@ export function createAeroWebAudioService(options = {}) {
       positionSeconds: snapshot.positionSeconds,
       durationSeconds: snapshot.durationSeconds,
       contextState: audioContext?.state ?? "unavailable",
+      // Transport intent is distinct from clock advancement. Only the owned
+      // lead handoff may defer a consumer's stopped-clock guard; never buffering
+      // after native start, a suspended context, or an explicit pause.
+      nativeStartupPending: state === "playing" && audioContext?.state === "running" && !snapshot.playing
+        && (pendingNativeLeadStart || Boolean(leadNode && snapshot.positionSeconds >= (source?.playbackTransform?.leadSeconds ?? 0))),
       autoplayState,
       visibilityState,
       leaseState,
