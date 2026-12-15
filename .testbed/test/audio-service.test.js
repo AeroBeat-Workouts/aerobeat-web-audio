@@ -1095,6 +1095,25 @@ test("native play waits for metadata and the requested seek before starting audi
   await service.destroy();
 });
 
+for (const tail of [false, true]) {
+  test(`native EOF before the queued ended event cannot publish a short stopped clock (tail=${tail})`, async () => {
+    const duration = 278.04410417;
+    const { context, media, service } = createNativeAudioFixture({ decodedDurationSeconds: duration });
+    await service.load(createArrayBufferSource("native-eof-race"), tail ? { minimumDurationSeconds: 279 } : {});
+    await service.play();
+    media.currentTime = 278.044104;
+    media.paused = true;
+    media.ended = true;
+    const clock = service.getClockSnapshot();
+    assert.equal(clock.positionSeconds, duration);
+    assert.equal(clock.playing, tail);
+    media.emit("ended");
+    assert.equal(context.createdNodes.length, tail ? 1 : 0);
+    assert.equal(service.getStatus().state, tail ? "playing" : "stopped");
+    await service.destroy();
+  });
+}
+
 test("native EOF without a scoring tail stops at song duration and cannot be revived by stale ended events", async () => {
   const { context, media, service } = createNativeAudioFixture({ decodedDurationSeconds: 3 });
   await service.load(createArrayBufferSource("native-no-tail"));

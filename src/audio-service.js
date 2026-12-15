@@ -403,6 +403,10 @@ export function createAeroWebAudioService(options = {}) {
       return Object.freeze({ ...clock.snapshot(now), playing: false });
     }
     if (pitchSource && playbackNode === pitchSource && state === "playing") {
+      // The native ended flag can precede its queued event. Settle that same
+      // owned end (including any scoring tail) before publishing a stopped clock.
+      pitchSource.syncEnded();
+      if (playbackNode !== pitchSource) return clock.snapshot(contextTime());
       // Native media owns audible position during decoding/seek/buffering stalls.
       clock.seek(pitchSource.positionSeconds + (source?.playbackTransform?.leadSeconds ?? 0), now);
       const snapshot = clock.snapshot(now);

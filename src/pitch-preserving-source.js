@@ -31,6 +31,7 @@
  * @typedef {import('./audio-service.js').AudioBufferSourceNodeAdapter & {
  *   positionSeconds: number,
  *   advancing: boolean,
+ *   syncEnded: () => void,
  *   dispose: () => void
  * }} PitchPreservingSource
  */
@@ -92,6 +93,7 @@ export function createPitchPreservingSource(context, bytes, contentType, mediaFa
         media.playbackRate = rate;
       }
     },
+    syncEnded: ended,
     get positionSeconds() { return media.currentTime; },
     get advancing() { return desiredPlaying && !media.paused && !media.seeking && !waiting && !media.ended; },
     connect(destination) { node.connect(destination); },
