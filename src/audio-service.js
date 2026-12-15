@@ -408,7 +408,10 @@ export function createAeroWebAudioService(options = {}) {
       pitchSource.syncEnded();
       if (playbackNode !== pitchSource) return clock.snapshot(contextTime());
       // Native media owns audible position during decoding/seek/buffering stalls.
-      clock.seek(pitchSource.positionSeconds + (source?.playbackTransform?.leadSeconds ?? 0), now);
+      // The media element and decoded buffer can disagree at the last packet.
+      // Never advance into the scoring tail before onended hands it the clock.
+      const musicPosition = Math.min(pitchSource.positionSeconds, decodedBuffer?.duration ?? Infinity);
+      clock.seek(musicPosition + (source?.playbackTransform?.leadSeconds ?? 0), now);
       const snapshot = clock.snapshot(now);
       return Object.freeze({ ...snapshot, playing: snapshot.playing && pitchSource.advancing && audioContext?.state === "running" });
     }

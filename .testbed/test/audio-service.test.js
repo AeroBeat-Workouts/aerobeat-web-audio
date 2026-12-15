@@ -1095,6 +1095,37 @@ test("native play waits for metadata and the requested seek before starting audi
   await service.destroy();
 });
 
+for (const queued of [false, true]) {
+  test(`native music cannot borrow scoring tail time and roll back at EOF (queued=${queued})`, async () => {
+    const decoded = 227.40079166666666, lead = 0.6, duration = 228.02683785075126;
+    const { context, media, service } = createNativeAudioFixture({ decodedDurationSeconds: decoded });
+    await service.load({ ...createArrayBufferSource("121f"), playbackTransform: { leadSeconds: lead, gainDb: 0 } }, { minimumDurationSeconds: duration });
+    await service.play();
+    context.advance(lead);
+    context.createdNodes[0].onended?.();
+    await settleNativeOperations();
+    media.currentTime = 227.400111;
+    assert.equal(service.getClockSnapshot().positionSeconds, media.currentTime + lead);
+    media.currentTime = 227.41;
+    const before = service.getClockSnapshot();
+    assert.equal(before.playing, true);
+    assert.equal(context.createdNodes.length, 1, "tail waits for native EOF");
+    media.paused = media.ended = true;
+    if (!queued) media.emit("ended");
+    const after = service.getClockSnapshot();
+    assert.ok(after.positionSeconds >= before.positionSeconds, `${before.positionSeconds} → ${after.positionSeconds}`);
+    assert.equal(after.positionSeconds, decoded + lead);
+    assert.equal(after.playing, true);
+    media.emit("ended");
+    assert.equal(context.createdNodes.length, 2);
+    context.advance(duration - after.positionSeconds);
+    context.createdNodes[1].onended?.();
+    assert.equal(service.getClockSnapshot().positionSeconds, duration);
+    assert.equal(service.getStatus().state, "stopped");
+    await service.destroy();
+  });
+}
+
 for (const tail of [false, true]) {
   test(`native EOF before the queued ended event cannot publish a short stopped clock (tail=${tail})`, async () => {
     const duration = 278.04410417;
